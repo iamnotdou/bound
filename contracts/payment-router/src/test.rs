@@ -1151,6 +1151,9 @@ fn two_agents_cannot_share_a_certificate_and_the_float_stays_per_certificate() {
 /// launder that money into the float: the outflow side has nothing to reduce,
 /// so the inflow side must not add anything back. Otherwise one
 /// `transfer(agent, agent, x)` would let the next clawback sweep the customer.
+/// The claim is about self-transfers only: a deliberate `deposit` by the agent
+/// does commit what it deposits, whatever its origin (see
+/// `withdrawing_and_redepositing_a_customers_payment_commits_it`).
 /// (`spent` still counts the self-transfer: a tracked payer's routed flow.)
 #[test]
 fn a_self_transfer_cannot_turn_a_customers_payment_into_float() {
@@ -1213,4 +1216,31 @@ fn a_partly_clamped_self_transfer_leaves_the_float_unchanged() {
     w.router.halt(&CERT);
     assert_eq!(w.router.clawback(&CERT, &w.agent), 10_0000000);
     assert_eq!(w.router.balance(&w.agent), 100_0000000);
+}
+
+/// Intended, and pinned so nobody "fixes" it: a `deposit` is the agent's own
+/// authorized act of committing USDC to the certificate, so it commits whatever
+/// it deposits, whatever its origin. An agent that withdraws a customer's
+/// payment and deposits it again has put it within the float, and a clawback
+/// can take it. Contrast the self-transfer tests above, which commit nothing.
+#[test]
+fn withdrawing_and_redepositing_a_customers_payment_commits_it() {
+    let w = World::new();
+    let customer = w.addr();
+    w.router.enroll(&w.agent, &CERT, &CAP);
+    w.mint(&customer, 200_0000000);
+    w.router.deposit(&customer, &100_0000000);
+    w.router.transfer(&customer, &w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 0);
+
+    w.router.withdraw(&w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 0);
+    w.router.deposit(&w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 100_0000000);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 100_0000000);
+    assert_eq!(w.router.balance(&w.agent), 0);
+    assert_eq!(w.router.balance(&w.operator), 100_0000000);
+    assert_fully_backed(&w);
 }
