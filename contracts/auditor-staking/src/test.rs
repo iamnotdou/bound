@@ -88,9 +88,8 @@ fn setup(env: &Env, min_stake: i128) -> Fixture<'_> {
     let registry = env.register(MockRegistry, ());
     let token = Address::generate(env);
     let treasury = Address::generate(env);
-    let contract_id = env.register(AuditorStaking, ());
+    let contract_id = env.register(AuditorStaking, (&cm, &registry, &token, min_stake));
     let client = AuditorStakingClient::new(env, &contract_id);
-    client.initialize(&cm, &registry, &token, &min_stake);
     Fixture {
         registry: MockRegistryClient::new(env, &registry),
         cm: MockChallengeManagerClient::new(env, &cm),
@@ -310,8 +309,10 @@ fn test_a_partial_slash_keeps_the_release_entries_alive() {
     let registry = env.register(MockRegistry, ());
     let token = env.register(MockToken, ());
     let treasury = Address::generate(&env);
-    let client = AuditorStakingClient::new(&env, &env.register(AuditorStaking, ()));
-    client.initialize(&cm, &registry, &token, &100_0000000);
+    let client = AuditorStakingClient::new(
+        &env,
+        &env.register(AuditorStaking, (&cm, &registry, &token, 100_0000000_i128)),
+    );
     let registry = MockRegistryClient::new(&env, &registry);
     let auditor = Address::generate(&env);
 

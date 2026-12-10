@@ -137,15 +137,9 @@ impl Fixture {
             .register_stellar_asset_contract_v2(token_admin.clone())
             .address();
         let registry_id = env.register(MockRegistry, ());
-        let vault = env.register(PremiumVault, ());
-
-        PremiumVaultClient::new(&env, &vault).initialize(
-            &registry_id,
-            &cm,
-            &token,
-            &treasury,
-            &rate_bps,
-            &fee_bps,
+        let vault = env.register(
+            PremiumVault,
+            (&registry_id, &cm, &token, &treasury, rate_bps, fee_bps),
         );
 
         token::StellarAssetClient::new(&env, &token).mint(&operator, &FUNDING);
@@ -436,16 +430,7 @@ fn a_fee_share_above_one_hundred_percent_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
     let a = Address::generate(&env);
-    let vault = env.register(PremiumVault, ());
-    PremiumVaultClient::new(&env, &vault).initialize(&a, &a, &a, &a, &200i128, &10_001i128);
-}
-
-#[test]
-#[should_panic(expected = "already_initialized")]
-fn double_initialize_panics() {
-    let f = Fixture::new();
-    let a = Address::generate(&f.env);
-    f.vault().initialize(&a, &a, &a, &a, &RATE_BPS, &FEE_BPS);
+    env.register(PremiumVault, (&a, &a, &a, &a, 200i128, 10_001i128));
 }
 
 // ---------------------------------------------------------------------------
@@ -740,9 +725,11 @@ fn only_the_challenge_manager_may_forfeit_or_terminate() {
         .register_stellar_asset_contract_v2(token_admin)
         .address();
     let registry_id = env.register(MockRegistry, ());
-    let vault = env.register(PremiumVault, ());
+    let vault = env.register(
+        PremiumVault,
+        (&registry_id, &cm, &token, &treasury, RATE_BPS, FEE_BPS),
+    );
     let client = PremiumVaultClient::new(&env, &vault);
-    client.initialize(&registry_id, &cm, &token, &treasury, &RATE_BPS, &FEE_BPS);
 
     MockRegistryClient::new(&env, &registry_id).set_cert(
         &1u64,
@@ -1007,14 +994,9 @@ impl Fixture {
         let cm = Address::generate(&env);
         let token = env.register(BlockingToken, ());
         let registry_id = env.register(MockRegistry, ());
-        let vault = env.register(PremiumVault, ());
-        PremiumVaultClient::new(&env, &vault).initialize(
-            &registry_id,
-            &cm,
-            &token,
-            &treasury,
-            &RATE_BPS,
-            &FEE_BPS,
+        let vault = env.register(
+            PremiumVault,
+            (&registry_id, &cm, &token, &treasury, RATE_BPS, FEE_BPS),
         );
         BlockingTokenClient::new(&env, &token).mint(&operator, &FUNDING);
         Self {

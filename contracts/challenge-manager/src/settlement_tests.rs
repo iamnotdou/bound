@@ -281,25 +281,28 @@ impl World<'_> {
         let treasury = Address::generate(&env);
         let pv_treasury = Address::generate(&env);
         let arbiter = Address::generate(&env);
-        let cm_id = env.register(ChallengeManager, ());
-        let cm = ChallengeManagerClient::new(&env, &cm_id);
-        cm.initialize(
-            &registry,
-            &staking,
-            &vault,
-            &Address::generate(&env),
-            &token,
-            &arbiter,
-            &treasury,
-            &STAKE,
-        );
         let premium = accrued.map(|a| {
             let pv = env.register(MoneyPremium, ());
             MoneyPremiumClient::new(&env, &pv).premium_init(&token, &a, &pv_treasury);
             mint.mint(&pv, &a);
-            cm.set_premium_vault(&pv);
             pv
         });
+        let cm_id = env.register(
+            ChallengeManager,
+            ChallengeManagerArgs::__constructor(
+                &registry,
+                &staking,
+                &vault,
+                &Address::generate(&env),
+                &token,
+                &arbiter,
+                &treasury,
+                &STAKE,
+                &Address::generate(&env),
+                &premium,
+            ),
+        );
+        let cm = ChallengeManagerClient::new(&env, &cm_id);
         World {
             env,
             cm,
@@ -1057,20 +1060,24 @@ fn test_an_unruled_claim_fails_and_forfeits_its_bond() {
 
 #[test]
 #[should_panic(expected = "arbiter_is_treasury")]
-fn test_initialize_refuses_an_arbiter_that_is_the_treasury() {
+fn test_constructor_refuses_an_arbiter_that_is_the_treasury() {
     let env = Env::default();
     env.mock_all_auths();
-    let cm = ChallengeManagerClient::new(&env, &env.register(ChallengeManager, ()));
     let same = Address::generate(&env);
-    cm.initialize(
-        &Address::generate(&env),
-        &Address::generate(&env),
-        &Address::generate(&env),
-        &Address::generate(&env),
-        &Address::generate(&env),
-        &same,
-        &same,
-        &STAKE,
+    env.register(
+        ChallengeManager,
+        ChallengeManagerArgs::__constructor(
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &same,
+            &same,
+            &STAKE,
+            &Address::generate(&env),
+            &None,
+        ),
     );
 }
 

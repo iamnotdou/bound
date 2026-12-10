@@ -84,18 +84,59 @@ function stellar(args: string[], _capture: boolean): string {
   }
 }
 
-/** Deploy a wasm file. Returns the new contract id (C...). */
-export function deploy(wasmPath: string, sourceSecret: string): string {
+/**
+ * The address `deploy` will create for this deployer and salt, derived offline
+ * by the same CLI and `--network` that deploy with them (no transaction).
+ *
+ * A contract deployed from an account is addressed by the hash of the network,
+ * that account and a 32-byte salt, and creating it needs that account's
+ * signature. So the address is known before the contract exists, and nobody
+ * else can put a contract there.
+ */
+export function contractIdFor(saltHex: string, sourceSecret: string): string {
+  const out = stellar(
+    [
+      "contract",
+      "id",
+      "wasm",
+      "--salt",
+      saltHex,
+      "--source-account",
+      sourceSecret,
+      "--network",
+      NETWORK,
+    ],
+    true,
+  );
+  const m = out.match(/C[A-Z2-7]{55}/);
+  if (!m) throw new Error(`could not parse contract id from \`contract id wasm\` output:\n${out}`);
+  return m[0];
+}
+
+/**
+ * Deploy a wasm file and run its constructor in the same operation. Returns
+ * the new contract id (C...).
+ *
+ * `constructorArgs` go after `--`, as `--arg_name value` pairs, exactly like
+ * `invoke`'s. With a `salt`, the id is the one `contractIdFor` predicted.
+ */
+export function deploy(
+  wasmPath: string,
+  sourceSecret: string,
+  opts: { salt?: string; constructorArgs?: string[] } = {},
+): string {
   const out = stellar(
     [
       "contract",
       "deploy",
       "--wasm",
       wasmPath,
+      ...(opts.salt ? ["--salt", opts.salt] : []),
       "--source-account",
       sourceSecret,
       "--network",
       NETWORK,
+      ...(opts.constructorArgs ? ["--", ...opts.constructorArgs] : []),
     ],
     true,
   );
@@ -251,17 +292,4 @@ export function seedUsdc(
     amount.toString(),
   ]);
   return "transferred";
-}
-
-/** Initialize a contract, tolerating the "already initialized" case on re-runs. */
-export function initialize(contractId: string, sourceSecret: string, args: string[]): void {
-  try {
-    invoke(contractId, sourceSecret, "initialize", args);
-  } catch (err: any) {
-    if (/already_initialized/.test(err.message)) {
-      console.warn(`  ⚠ ${contractId} already initialized — skipping`);
-      return;
-    }
-    throw err;
-  }
 }

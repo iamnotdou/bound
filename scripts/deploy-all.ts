@@ -2,19 +2,24 @@
 //
 //   pnpm deploy   (→ ts-node --project scripts/tsconfig.json scripts/deploy-all.ts)
 //
-// Dependency note: the contracts reference each other (ReserveVault, AuditorStaking
+// Every contract takes its wiring as constructor arguments, so deploying it and
+// setting it up are one operation and there is no setup call for anyone else to
+// make first. The contracts reference each other (ReserveVault, AuditorStaking
 // and Registry all need the ChallengeManager address; ChallengeManager needs all
-// the others). `initialize` only stores addresses — it makes no cross-contract
-// calls — so we deploy them all first, then initialize once every address is known.
+// the others), so every address is computed before anything is deployed: a
+// contract deployed from the operator's account with a salt lives at
+// hash(network, operator, salt), which is known up front and which only the
+// operator can create. No constructor makes a cross-contract call — they only
+// store addresses — so the deploy order does not matter.
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { existsSync, writeFileSync } from "node:fs";
 import {
   readEnv,
   writeEnvValues,
   deploy,
-  initialize,
-  invoke,
+  contractIdFor,
   usdc,
   assetLine,
   NETWORK,
@@ -85,7 +90,6 @@ function main() {
   const operatorSecret = env.OPERATOR_SECRET;
   const operatorAddr = env.OPERATOR_ADDRESS;
   const usdcAddr = env.USDC_ADDRESS;
-  const arbiterSecret = env.ARBITER_SECRET;
   const arbiterAddr = env.ARBITER_ADDRESS;
   const treasuryAddr = env.TREASURY_ADDRESS;
 
@@ -93,7 +97,6 @@ function main() {
     OPERATOR_SECRET: operatorSecret,
     OPERATOR_ADDRESS: operatorAddr,
     USDC_ADDRESS: usdcAddr,
-    ARBITER_SECRET: arbiterSecret,
     ARBITER_ADDRESS: arbiterAddr,
     TREASURY_ADDRESS: treasuryAddr,
   })) {
@@ -111,20 +114,123 @@ function main() {
 
   buildWasm();
 
-  // --- Phase A: deploy them all, collect addresses ---
-  console.log("\nDeploying contracts…");
-  const addr = {
-    reserve_vault: deploy(wasmPath(WASM.reserve_vault), operatorSecret),
-    auditor_staking: deploy(wasmPath(WASM.auditor_staking), operatorSecret),
-    fee_escrow: deploy(wasmPath(WASM.fee_escrow), operatorSecret),
-    challenge_manager: deploy(wasmPath(WASM.challenge_manager), operatorSecret),
-    registry: deploy(wasmPath(WASM.registry), operatorSecret),
-    payment_router: deploy(wasmPath(WASM.payment_router), operatorSecret),
-    premium_vault: deploy(wasmPath(WASM.premium_vault), operatorSecret),
-  };
+  // --- Phase A: every address, before any contract exists ---
+  // A fresh random salt per contract per run, so a re-run deploys a new set
+  // rather than colliding with the last one.
+  console.log("\nComputing contract addresses…");
+  const salt = Object.fromEntries(
+    Object.keys(WASM).map((name) => [name, randomBytes(32).toString("hex")]),
+  ) as Record<keyof typeof WASM, string>;
+  const addr = Object.fromEntries(
+    Object.entries(salt).map(([name, s]) => [name, contractIdFor(s, operatorSecret)]),
+  ) as Record<keyof typeof WASM, string>;
   for (const [name, id] of Object.entries(addr)) console.log(`  ${name.padEnd(18)} ${id}`);
 
-  // Persist immediately so a failed init step doesn't lose deployed addresses.
+  // The arbiter now resolves only FakeSignature. InsufficientReserve,
+  // BoundExceeded and ExpiredCertificate are all trustless, which is what this
+  // revision is for. It is a separate account (checked above), because the
+  // arbiter names the victims who can receive an auditor's slash.
+  const arbiter = arbiterAddr;
+  // Slashed auditor stake that no arbiter-assessed victim is owed goes here.
+  // There is no admin, so this address cannot be changed after deployment.
+  const treasury = treasuryAddr;
+
+  // --- Phase B: deploy each contract with its constructor arguments ---
+  const constructorArgs: Record<keyof typeof WASM, string[]> = {
+    // No operator and no global unlock: balances, locks and unlock times are
+    // all keyed by certificate id now, and the operator is read per
+    // certificate from the Registry.
+    reserve_vault: [
+      "--registry",
+      addr.registry,
+      "--challenge_manager",
+      addr.challenge_manager,
+      "--token",
+      usdcAddr,
+    ],
+    auditor_staking: [
+      "--challenge_manager",
+      addr.challenge_manager,
+      "--registry",
+      addr.registry,
+      "--token",
+      usdcAddr,
+      "--min_stake",
+      AUDITOR_MIN_STAKE,
+    ],
+    fee_escrow: ["--challenge_manager", addr.challenge_manager, "--token", usdcAddr],
+    // The router and the premium vault are constructor arguments too. Without
+    // the router, BoundExceeded and ExpiredCertificate — the two trustless
+    // proofs — resolve into `router_not_set`; without the premium vault, step 4
+    // of the settlement waterfall is silently skipped. Naming both here means
+    // there is no later wiring step to skip, and no setter to race.
+    challenge_manager: [
+      "--registry",
+      addr.registry,
+      "--auditor_staking",
+      addr.auditor_staking,
+      "--reserve_vault",
+      addr.reserve_vault,
+      "--fee_escrow",
+      addr.fee_escrow,
+      "--token",
+      usdcAddr,
+      "--arbiter",
+      arbiter,
+      "--treasury",
+      treasury,
+      "--min_stake",
+      CHALLENGE_MIN_BOND,
+      "--router",
+      addr.payment_router,
+      // `Option<Address>`, which the CLI reads as JSON: a bare C... is
+      // rejected, a JSON string is `Some`.
+      "--premium_vault",
+      JSON.stringify(addr.premium_vault),
+    ],
+    registry: [
+      "--challenge_manager",
+      addr.challenge_manager,
+      "--auditor_staking",
+      addr.auditor_staking,
+    ],
+    payment_router: ["--registry", addr.registry, "--token", usdcAddr],
+    // `treasury`, `rate_bps` and `fee_bps` are frozen here: there is no admin
+    // and no setter, so re-pricing coverage means a fresh deployment. That is
+    // the same rule the ChallengeManager's treasury follows, and for the same
+    // reason — a mutable destination for forfeited money is a prize somebody
+    // can aim.
+    premium_vault: [
+      "--registry",
+      addr.registry,
+      "--challenge_manager",
+      addr.challenge_manager,
+      "--token",
+      usdcAddr,
+      "--treasury",
+      treasury,
+      "--rate_bps",
+      PREMIUM_RATE_BPS,
+      "--fee_bps",
+      PREMIUM_FEE_BPS,
+    ],
+  };
+
+  console.log("\nDeploying contracts…");
+  for (const name of Object.keys(WASM) as (keyof typeof WASM)[]) {
+    console.log(`  ${name}`);
+    const id = deploy(wasmPath(WASM[name]), operatorSecret, {
+      salt: salt[name],
+      constructorArgs: constructorArgs[name],
+    });
+    // Every other contract was constructed pointing at the predicted address,
+    // so a mismatch would leave the deployment wired to nothing. Stop at once.
+    if (id !== addr[name]) {
+      throw new Error(`${name} deployed at ${id}, but its address was computed as ${addr[name]}`);
+    }
+  }
+
+  // Persist the deployed addresses.
   writeEnvValues({
     RESERVE_VAULT_ADDRESS: addr.reserve_vault,
     AUDITOR_STAKING_ADDRESS: addr.auditor_staking,
@@ -187,135 +293,8 @@ function main() {
   );
   console.log(`  wrote ${deploymentPath}`);
 
-  // --- Phase B: initialize (all addresses known) ---
-  // The arbiter now resolves only FakeSignature. InsufficientReserve,
-  // BoundExceeded and ExpiredCertificate are all trustless, which is what this
-  // revision is for. It is a separate account (checked above), because the
-  // arbiter names the victims who can receive an auditor's slash.
-  const arbiter = arbiterAddr;
-  // Slashed auditor stake that no arbiter-assessed victim is owed goes here.
-  // There is no admin, so this address cannot be changed after initialize.
-  const treasury = treasuryAddr;
-
-  console.log("\nInitializing contracts…");
-
-  console.log("  reserve_vault");
-  // No operator and no global unlock: balances, locks and unlock times are all
-  // keyed by certificate id now, and the operator is read per certificate from
-  // the Registry.
-  initialize(addr.reserve_vault, operatorSecret, [
-    "--registry",
-    addr.registry,
-    "--challenge_manager",
-    addr.challenge_manager,
-    "--token",
-    usdcAddr,
-  ]);
-
-  console.log("  auditor_staking");
-  initialize(addr.auditor_staking, operatorSecret, [
-    "--challenge_manager",
-    addr.challenge_manager,
-    "--registry",
-    addr.registry,
-    "--token",
-    usdcAddr,
-    "--min_stake",
-    AUDITOR_MIN_STAKE,
-  ]);
-
-  console.log("  fee_escrow");
-  initialize(addr.fee_escrow, operatorSecret, [
-    "--challenge_manager",
-    addr.challenge_manager,
-    "--token",
-    usdcAddr,
-  ]);
-
-  console.log("  challenge_manager");
-  initialize(addr.challenge_manager, operatorSecret, [
-    "--registry",
-    addr.registry,
-    "--auditor_staking",
-    addr.auditor_staking,
-    "--reserve_vault",
-    addr.reserve_vault,
-    "--fee_escrow",
-    addr.fee_escrow,
-    "--token",
-    usdcAddr,
-    "--arbiter",
-    arbiter,
-    "--treasury",
-    treasury,
-    "--min_stake",
-    CHALLENGE_MIN_BOND,
-  ]);
-
-  console.log("  registry");
-  initialize(addr.registry, operatorSecret, [
-    "--challenge_manager",
-    addr.challenge_manager,
-    "--auditor_staking",
-    addr.auditor_staking,
-  ]);
-
-  console.log("  payment_router");
-  initialize(addr.payment_router, operatorSecret, [
-    "--registry",
-    addr.registry,
-    "--token",
-    usdcAddr,
-  ]);
-
-  console.log("  premium_vault");
-  // `treasury`, `rate_bps` and `fee_bps` are frozen here: there is no admin and
-  // no setter, so re-pricing coverage means a fresh deployment. That is the same
-  // rule the ChallengeManager's treasury follows, and for the same reason — a
-  // mutable destination for forfeited money is a prize somebody can aim.
-  initialize(addr.premium_vault, operatorSecret, [
-    "--registry",
-    addr.registry,
-    "--challenge_manager",
-    addr.challenge_manager,
-    "--token",
-    usdcAddr,
-    "--treasury",
-    treasury,
-    "--rate_bps",
-    PREMIUM_RATE_BPS,
-    "--fee_bps",
-    PREMIUM_FEE_BPS,
-  ]);
-
-  // THE STEP THAT MUST NOT BE SKIPPED.
-  //
-  // set_router is one-shot and arbiter-gated. Without it, ChallengeManager has
-  // no router to read `spent` from, so BoundExceeded and ExpiredCertificate —
-  // the two trustless proofs this revision exists to enable — both resolve into
-  // `router_not_set`, while every contract test still passes. A deployment that
-  // skips this looks healthy and is silently missing half its proof surface.
-  console.log("  challenge_manager.set_router");
-  invoke(addr.challenge_manager, arbiterSecret, "set_router", ["--router", addr.payment_router]);
-
-  // THE SECOND STEP THAT MUST NOT BE SKIPPED — same trap, different contract.
-  //
-  // set_premium_vault is one-shot and arbiter-gated, exactly like set_router.
-  // Without it the ChallengeManager has no premium vault to call, so step 4 of
-  // the settlement waterfall — forfeiting a slashed auditor's unclaimed premium
-  // to the victim and the treasury — is silently skipped on every challenge,
-  // while every contract test still passes and the premium vault happily takes
-  // operators' money it will never forfeit. It is deliberately a skip rather
-  // than a panic so that a deployment predating the premium economy can still
-  // settle; `challenge_manager.has_premium_vault()` is how you check.
-  console.log("  challenge_manager.set_premium_vault");
-  invoke(addr.challenge_manager, arbiterSecret, "set_premium_vault", [
-    "--premium_vault",
-    addr.premium_vault,
-  ]);
-
   console.log(
-    `\n✓ All 7 contracts deployed, initialized, router and premium vault wired, written to ${ENV_PATH} and deployments/${LABEL}.json`,
+    `\n✓ All 7 contracts deployed and constructed, router and premium vault wired, written to ${ENV_PATH} and deployments/${LABEL}.json`,
   );
 }
 

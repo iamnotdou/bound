@@ -124,10 +124,12 @@ pub struct Registry;
 
 #[contractimpl]
 impl Registry {
-    pub fn initialize(env: Env, challenge_manager: Address, auditor_staking: Address) {
-        if env.storage().instance().has(&DataKey::ChallengeManager) {
-            panic!("already_initialized");
-        }
+    /// Runs once, in the same operation that creates the contract, so no one can
+    /// call it ahead of the deployer and name a ChallengeManager or
+    /// AuditorStaking of their own. The deploy script precomputes every
+    /// contract's address from its salt, which is how this can name a
+    /// ChallengeManager that does not exist yet.
+    pub fn __constructor(env: Env, challenge_manager: Address, auditor_staking: Address) {
         env.storage()
             .instance()
             .set(&DataKey::ChallengeManager, &challenge_manager);
@@ -318,7 +320,7 @@ impl Registry {
         // already provable as fraud, so it has to measure the *same balance the
         // proof will measure*. `ChallengeManager::reserve_shortfall` reads
         // `DataKey::ReserveVault` — the vault named at the ChallengeManager's
-        // own `initialize` — and `pay_from_reserve` settles out of that same
+        // own constructor — and `pay_from_reserve` settles out of that same
         // one. `cert.reserve_vault_contract` is operator-supplied and, as of
         // today, read by nothing at all: no settlement path consults it.
         // Checking the balance there would let an operator point at a vault
@@ -330,12 +332,8 @@ impl Registry {
         // not the thing read here.
         //
         // The Registry does not store the vault address of its own. It asks the
-        // ChallengeManager, which it already holds from `initialize`, so the
-        // two can never drift apart into two different addresses — and so
-        // `initialize`'s argument list, which is the on-chain ABI the deploy
-        // script and the committed bindings pass positionally, does not have to
-        // widen. That is the same reasoning `ChallengeManager::set_router` and
-        // `set_premium_vault` are built on.
+        // ChallengeManager, which it already holds from its constructor, so the
+        // two can never drift apart into two different addresses.
         //
         // This does turn `attest` into a cross-contract call, and therefore
         // makes attestation depend on the ChallengeManager and the vault being
@@ -842,9 +840,8 @@ mod tests {
         mock_challenge_manager::MockChallengeManagerClient::new(env, &cm_id)
             .set_reserve_vault(&vault_id);
 
-        let registry_id = env.register(Registry, ());
+        let registry_id = env.register(Registry, (&cm_id, &mock_staking_id));
         let client = RegistryClient::new(env, &registry_id);
-        client.initialize(&cm_id, &mock_staking_id);
         (client, cm_id, vault)
     }
 
