@@ -51,10 +51,17 @@ impl FeeEscrow {
     }
 
     // Operator deposits audit fee, specifies which auditor will receive it.
-    // There is one slot per contract: each call overwrites the stored operator,
-    // auditor and amount (it does not add to them), and any address can call
-    // it as its own operator.
+    //
+    // Single use. There is one slot per contract, and any address can call
+    // this as its own operator, so a second deposit used to overwrite the
+    // stored operator, auditor and amount — stranding the first deposit's
+    // tokens — and a deposit after the one release could never be released.
+    // Now the first deposit is the only one: once `Auditor` has been set,
+    // released or not, every further deposit panics before any token moves.
     pub fn deposit(env: Env, operator: Address, auditor: Address, amount: i128) {
+        if env.storage().instance().has(&DataKey::Auditor) {
+            panic!("already_deposited");
+        }
         operator.require_auth();
 
         let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
@@ -71,8 +78,8 @@ impl FeeEscrow {
     }
 
     // The auditor named by the latest deposit collects the fee. Nothing checks
-    // attestation, timing or open challenges. `Released` is never reset, so
-    // after one release no later deposit can be released.
+    // attestation, timing or open challenges. `Released` is never reset, and
+    // `deposit` refuses any deposit after the first, so this pays out once.
     pub fn release_to_auditor(env: Env) {
         let auditor: Address = env.storage().instance().get(&DataKey::Auditor).unwrap();
         auditor.require_auth();
@@ -191,5 +198,98 @@ mod tests {
         });
 
         client.release_to_auditor(); // should panic: no_deposit
+    }
+
+    // -----------------------------------------------------------------------
+    // Single use: a second deposit is refused, never written over the first.
+    // -----------------------------------------------------------------------
+
+    struct World {
+        env: Env,
+        escrow: Address,
+        token: Address,
+        operator: Address,
+        auditor: Address,
+        stranger: Address,
+    }
+
+    const FEE: i128 = 500_0000000;
+
+    fn world() -> World {
+        let env = Env::default();
+        env.mock_all_auths();
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        let operator = Address::generate(&env);
+        let auditor = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        let sac = token::StellarAssetClient::new(&env, &token);
+        sac.mint(&operator, &(FEE * 2));
+        sac.mint(&stranger, &FEE);
+        let escrow = env.register(FeeEscrow, ());
+        FeeEscrowClient::new(&env, &escrow).initialize(&Address::generate(&env), &token);
+        World {
+            env,
+            escrow,
+            token,
+            operator,
+            auditor,
+            stranger,
+        }
+    }
+
+    impl World {
+        fn client(&self) -> FeeEscrowClient<'_> {
+            FeeEscrowClient::new(&self.env, &self.escrow)
+        }
+        fn balance(&self, who: &Address) -> i128 {
+            token::Client::new(&self.env, &self.token).balance(who)
+        }
+    }
+
+    /// Anybody may call `deposit` as their own operator. Before the fix a
+    /// stranger's 1-stroop deposit replaced the operator's amount and auditor,
+    /// and the operator's fee was stranded. Now it is refused and the first
+    /// deposit is released, whole, to the auditor it named.
+    #[test]
+    fn a_strangers_deposit_cannot_overwrite_an_existing_one() {
+        let w = world();
+        w.client().deposit(&w.operator, &w.auditor, &FEE);
+
+        assert!(w
+            .client()
+            .try_deposit(&w.stranger, &w.stranger, &1i128)
+            .is_err());
+        assert_eq!(w.balance(&w.stranger), FEE);
+        assert_eq!(w.client().get_amount(), FEE);
+
+        w.client().release_to_auditor();
+        assert_eq!(w.balance(&w.auditor), FEE);
+        assert_eq!(w.balance(&w.escrow), 0);
+    }
+
+    /// After the one release, a further deposit used to be accepted and then
+    /// could never be released. Now it is refused before any token moves.
+    #[test]
+    fn a_deposit_after_release_is_refused_rather_than_stranded() {
+        let w = world();
+        w.client().deposit(&w.operator, &w.auditor, &FEE);
+        w.client().release_to_auditor();
+
+        assert!(w
+            .client()
+            .try_deposit(&w.operator, &w.auditor, &FEE)
+            .is_err());
+        assert_eq!(w.balance(&w.operator), FEE);
+        assert_eq!(w.balance(&w.escrow), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "already_deposited")]
+    fn a_second_deposit_panics_with_already_deposited() {
+        let w = world();
+        w.client().deposit(&w.operator, &w.auditor, &FEE);
+        w.client().deposit(&w.operator, &w.auditor, &FEE);
     }
 }
