@@ -98,7 +98,8 @@ struct BoundWorld {
     challenger2: Address,
     victim2: Address,
     arbiter: Address,
-    /// Where every slashed stroop goes, and the only place it may go.
+    /// Where every slashed stroop goes that is not paying an arbiter-assessed
+    /// victim's unpaid harm — the whole slash, on a predicate-only proof.
     treasury: Address,
 }
 
@@ -676,10 +677,11 @@ fn insufficient_reserve_fraud_pays_the_treasury_and_fee_from_the_operators_own_r
 /// The most extreme fraud: a certificate claiming a reserve that was never
 /// funded at all.
 ///
-/// There is no operator reserve, so **the victim is paid nothing** — victim
-/// compensation comes only from the operator's own money, never from the
-/// auditor's. The auditor is still slashed, capped by their allocation, and
-/// every slashed stroop lands in the treasury.
+/// The proof is a predicate one, so **the victim is paid nothing**: a predicate
+/// assesses no victim (R2), and only arbiter-assessed harm is compensated,
+/// from the reserve or the slash. The auditor is still slashed, capped by their
+/// allocation, and with no assessed victim every slashed stroop lands in the
+/// treasury.
 ///
 /// This is the test that proves the prize is gone: the party who filed the
 /// proof and the party named as victim between them receive none of the
@@ -701,7 +703,7 @@ fn insufficient_reserve_slash_goes_to_the_treasury_and_never_to_victim_or_challe
     assert_eq!(w.balance(&w.treasury), slash);
 
     // The victim received no part of it. They received nothing at all, because
-    // the operator posted nothing to compensate them with.
+    // a predicate proof assesses no harm to them — and the reserve is empty.
     assert_eq!(w.balance(&w.victim), 0);
     // The challenger got their bond back and not one stroop more: the fee is a
     // share of harm paid from the reserve, and the reserve is empty.
@@ -1616,14 +1618,15 @@ fn unrelated_deposit_does_not_rescue_an_unfunded_certificate() {
     w.resolve(challenge_id);
 
     // The fraud proof UPHOLDS, and this certificate's whole allocation is
-    // slashed — to the treasury, which is the only place it may go.
+    // slashed — to the treasury, because a predicate proof assesses no victim
+    // for the slash to pay.
     assert!(w.cm().get_challenge(&challenge_id).verdict == CmVerdict::ChallengeWins);
     assert_eq!(w.staking().get_stake(&w.auditor), 0);
     assert_eq!(w.balance(&w.staking), 0);
     assert_eq!(w.balance(&w.treasury), ALLOCATION);
     // The named victim received nothing: a predicate proof pays no victim (R2),
-    // the reserve is empty anyway, and the auditor's money is not theirs to
-    // receive.
+    // the reserve is empty anyway, and the slash pays only arbiter-assessed
+    // victims.
     assert_eq!(w.balance(&w.victim), victim_before);
     assert_eq!(w.balance(&w.challenger), FUNDING);
     assert_eq!(
@@ -1971,8 +1974,9 @@ fn an_arbitrary_operator_can_fund_only_their_own_certificate() {
 /// That is not a new trust assumption. For these proof types the arbiter
 /// already decides whether fraud occurred at all, so letting them also name the
 /// amount grants them nothing they did not have — and their number travels the
-/// identical rails: capped by `reserve + allocation`, victim paid only from the
-/// operator's own reserve, slash only to the treasury.
+/// identical rails: capped by `reserve + allocation`, victim paid from the
+/// operator's own reserve first, then from the slash only up to the harm the
+/// arbiter assessed for them, and the rest of the slash to the treasury.
 #[test]
 fn arbiter_resolves_subjective_proof_types_both_ways() {
     // Fraud found by the arbiter, with a stated harm → a real settlement.
@@ -2002,14 +2006,20 @@ fn arbiter_resolves_subjective_proof_types_both_ways() {
     w.settle_window(cert_id);
     assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
 
-    //   victim = min(300, 100) = $100  <- the operator's own reserve, drained
-    //   fee    = min(30, 0)    = $0    <- nothing left in that reserve
-    //   slash  = 300 - 100     = $200  <- the treasury, capped by the $600 alloc
+    //   payable          = min(300, 100 + 600)    = $300
+    //   reserve draw     = min(300, 100)          = $100  -> victim (pool = min(100, 300))
+    //   fee              = min(30, 100 - 100)     = $0    <- nothing left in that reserve
+    //   slash            = min(300 - 100, 600)    = $200  <- capped by the $600 alloc
+    //   slash to victims = min(200, 300 - 100)    = $200  -> victim, its unpaid harm
+    //   slash to treasury = 200 - 200             = $0
+    //   victim total     = 100 + 200              = $300  = exactly the assessed harm
     let slash = stated_harm - deposited;
     assert_eq!(slash, 200_0000000);
-    assert_eq!(w.balance(&w.victim), deposited);
-    assert_eq!(w.balance(&w.treasury), slash);
+    assert_eq!(w.balance(&w.victim), deposited + slash);
+    assert_eq!(w.balance(&w.victim), stated_harm);
+    assert_eq!(w.balance(&w.treasury), 0);
     assert_eq!(w.reserve_of(cert_id), 0);
+    assert_eq!(w.total_in_the_system(), FUNDING * 5);
 
     // The auditor is slashed by exactly that, and the remainder comes back as
     // free stake rather than being stranded on the dead certificate.
@@ -2061,8 +2071,9 @@ fn arbiter_resolves_subjective_proof_types_both_ways() {
 ///
 /// The arbiter names a harm far larger than everything backing the certificate.
 /// `payable = min(harm, reserve + allocation)` still binds: the victim gets the
-/// whole reserve, the treasury gets the whole allocation, and the $99,000 of
-/// "harm" beyond that is simply not paid — not borrowed from another
+/// whole reserve and the whole slashed allocation — $1,000, all of it within
+/// their assessed harm — and the $99,000 of "harm" beyond that is simply not
+/// paid — not borrowed from another
 /// certificate, not taken from the auditor's unallocated stake, not minted.
 #[test]
 fn arbiter_stated_harm_beyond_the_collateral_is_still_capped_by_payable() {
@@ -2086,9 +2097,14 @@ fn arbiter_stated_harm_beyond_the_collateral_is_still_capped_by_payable() {
         .resolve_by_arbiter(&id, &true, &outrageous, &w.cm().get_challenge(&id).victim);
     w.settle_window(cert_id);
 
-    // payable = reserve + allocation = $400 + $600 = $1,000, and no more.
-    assert_eq!(w.balance(&w.victim), deposited); // the whole reserve
-    assert_eq!(w.balance(&w.treasury), ALLOCATION); // the whole allocation
+    //   payable          = min(100,000, 400 + 600)     = $1,000, and no more
+    //   reserve draw     = min(1,000, 400)             = $400  -> victim
+    //   fee              = min(10,000, 400 - 400)      = $0
+    //   slash            = min(1,000 - 400, 600)       = $600  <- the whole allocation
+    //   slash to victims = min(600, 100,000 - 400)     = $600  -> victim
+    //   slash to treasury = 600 - 600                  = $0
+    assert_eq!(w.balance(&w.victim), deposited + ALLOCATION); // reserve + slash
+    assert_eq!(w.balance(&w.treasury), 0);
     assert_eq!(w.reserve_of(cert_id), 0);
     assert_eq!(w.allocation_of(cert_id), 0);
 
@@ -2115,21 +2131,38 @@ fn arbiter_stated_harm_beyond_the_collateral_is_still_capped_by_payable() {
     assert_eq!(total, FUNDING * 5);
 }
 
-/// **The arbiter cannot aim the slash.** Whatever verdict and quantity they
-/// pass, slashed stake reaches the treasury and only the treasury — the
-/// destination is not a parameter of any call the arbiter can make.
+/// **The slash reaches an assessed victim only up to their assessed harm.**
+/// The rest goes to the treasury, and the challenger never receives any of it
+/// as such.
 ///
-/// This is what keeps the self-dealing property intact on the arbiter path: an
-/// arbiter who is bribed to overstate harm still cannot route the auditor's
-/// money to whoever bribed them.
+/// The auditor's slash pays the arbiter-assessed victims' UNPAID harm first,
+/// pro rata, and only to the address the arbiter named — never the address the
+/// challenger suggested. Whatever the slash exceeds that by goes to the
+/// treasury. A predicate claim in the same window enlarges the slash (it adds
+/// to `total_harm`, hence `payable`), but assesses no victim, so its part
+/// cannot reach anybody.
+///
+/// This is what keeps the self-dealing property intact on the arbiter path: a
+/// challenger cannot route the auditor's money to themselves by naming
+/// themselves, and no victim receives more than the harm the arbiter assessed.
 #[test]
-fn arbiter_cannot_direct_the_slash_to_a_victim_or_a_challenger() {
+fn slash_pays_assessed_victims_only_up_to_their_harm_and_the_excess_to_the_treasury() {
     let (w, cert_id) = staked_and_attested(); // no reserve at all
     assert_eq!(w.reserve_of(cert_id), 0);
 
-    // The challenger names themselves as the victim and the arbiter states a
-    // harm far above the allocation — the most favourable possible setup for
-    // the two parties who can actually influence the outcome.
+    // A true predicate claim: the vault holds $0 against a $1,000 claim. It
+    // assesses no victim, so `victim2` is named but will be paid nothing.
+    let predicate = w.challenge_as(
+        &w.challenger2,
+        &w.victim2,
+        cert_id,
+        ProofType::InsufficientReserve,
+        MIN_CHALLENGE_STAKE,
+    );
+
+    // The challenger files a `FakeSignature` claim naming THEMSELVES as the
+    // victim. The arbiter upholds it at $200 of harm and names the real victim.
+    let assessed = 200_0000000i128;
     let id = w.cm().challenge(
         &w.challenger,
         &cert_id,
@@ -2137,26 +2170,34 @@ fn arbiter_cannot_direct_the_slash_to_a_victim_or_a_challenger() {
         &w.challenger,
         &MIN_CHALLENGE_STAKE,
     );
-    w.cm().resolve_by_arbiter(
-        &id,
-        &true,
-        &50_000_0000000i128,
-        &w.cm().get_challenge(&id).victim,
-    );
+    w.cm().resolve_by_arbiter(&id, &true, &assessed, &w.victim);
     w.settle_window(cert_id);
+    assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
+    assert!(w.verdict_of(predicate) == CmVerdict::ChallengeWins);
 
-    // Every slashed stroop is in the treasury.
-    assert_eq!(w.balance(&w.treasury), ALLOCATION);
-    // The challenger-cum-victim is exactly where they started: bond returned,
-    // and no part of the auditor's stake. There was no reserve to compensate
-    // them from, and the stake is not theirs to receive.
+    //   total harm       = 200 (assessed) + 1,000 (shortfall) = $1,200
+    //   payable          = min(1,200, 0 + 600)               = $600
+    //   reserve draw     = min(600, 0)                       = $0
+    //   fee              = min(120, 0 - 0)                   = $0
+    //   slash            = min(600 - 0, 600)                 = $600  <- the whole allocation
+    //   slash to victims = min(600, 200 - 0)                 = $200  -> victim (arbiter-named)
+    //   slash to treasury = 600 - 200                        = $400  -> treasury
+    assert_eq!(w.balance(&w.victim), assessed);
+    assert_eq!(w.balance(&w.treasury), ALLOCATION - assessed);
+    // The predicate claim's named victim gets nothing: a predicate assesses no
+    // harm to anybody.
+    assert_eq!(w.balance(&w.victim2), 0);
+    // Both challengers are exactly where they started: bond back, no fee (the
+    // reserve is empty) and no part of the slash — including the one who named
+    // themselves as the victim.
     assert_eq!(w.balance(&w.challenger), FUNDING);
-    assert_eq!(w.balance(&w.victim), 0);
+    assert_eq!(w.balance(&w.challenger2), FUNDING);
     assert_eq!(w.balance(&w.arbiter), 0);
     assert_eq!(
         w.staking().get_stake(&w.auditor),
         AUDITOR_STAKE - ALLOCATION
     );
+    assert_eq!(w.total_in_the_system(), FUNDING * 5);
 }
 
 /// Only the named arbiter may rule on a subjective challenge.
@@ -3046,12 +3087,16 @@ fn the_arbiter_still_slashes_the_same_breach_when_it_states_harm() {
         .resolve_by_arbiter(&id, &true, &harm, &w.cm().get_challenge(&id).victim);
     w.settle_window(cert_id);
 
-    //   victim = min(1200, 1000) = $1,000  <- the operator's own reserve
-    //   fee    = min(120, 0)     = $0      <- nothing left in that reserve
-    //   slash  = 1200 - 1000     = $200    <- the treasury, within the $600 alloc
-    assert_eq!(w.balance(&w.victim), RESERVE_CLAIM);
-    assert_eq!(w.balance(&w.treasury), 200_0000000);
+    //   payable          = min(1200, 1000 + 600)  = $1,200
+    //   reserve draw     = min(1200, 1000)        = $1,000  -> victim
+    //   fee              = min(120, 1000 - 1000)  = $0      <- nothing left in that reserve
+    //   slash            = min(1200 - 1000, 600)  = $200    <- within the $600 alloc
+    //   slash to victims = min(200, 1200 - 1000)  = $200    -> victim, its unpaid harm
+    //   slash to treasury = 200 - 200             = $0
+    assert_eq!(w.balance(&w.victim), harm);
+    assert_eq!(w.balance(&w.treasury), 0);
     assert_eq!(w.reserve_of(cert_id), 0);
+    assert_eq!(w.total_in_the_system(), FUNDING * 5);
     assert_eq!(
         w.staking().get_stake(&w.auditor),
         AUDITOR_STAKE - 200_0000000
@@ -3277,8 +3322,8 @@ fn claim_accrue_claim_pays_the_right_total_and_never_twice() {
 ///   claim $1,000, deposit $200 → proven harm $800
 ///   draw     = min(payable, reserve)          = $200   -> treasury (R2)
 ///   fee      = 10% of harm, capped by what is left = $0
-///   slash    = min(harm - draw, allocation)   = $600   -> treasury
-///   step 4   cap = assessed harm - victim pool = $0, so the accrued-unclaimed
+///   slash    = min(harm - draw, allocation)   = $600   -> treasury (no assessed victim)
+///   step 4   cap = assessed harm - victim pool - slash to victims = $0, so the accrued-unclaimed
 ///            $6.75 -> treasury; the unaccrued $13.50 -> treasury
 #[test]
 fn a_slashed_auditor_forfeits_unclaimed_premium_and_keeps_what_they_claimed() {
@@ -3315,7 +3360,7 @@ fn a_slashed_auditor_forfeits_unclaimed_premium_and_keeps_what_they_claimed() {
 
     // Step 4's split, exactly as specified — with R2's change of recipient.
     // The accrued-but-unclaimed premium is still forfeited. Its victim cap is
-    // the *arbiter-assessed* harm the reserve did not cover, which on a
+    // the *arbiter-assessed* harm neither the reserve nor the slash covered, which on a
     // predicate proof is zero, so it follows the reserve draw into the treasury.
     assert_eq!(w.balance(&w.victim), 0);
     assert_eq!(
@@ -3346,7 +3391,8 @@ fn a_slashed_auditor_forfeits_unclaimed_premium_and_keeps_what_they_claimed() {
 }
 
 /// The victim's share of a forfeited premium is capped by the arbiter-assessed
-/// harm the operator's own reserve did not already cover.
+/// harm that neither the operator's own reserve nor the auditor's slash
+/// already covered.
 ///
 /// Here the proof is a predicate one with no assessed harm at all (and the
 /// reserve covers the $100 shortfall in full besides), so the cap is zero and
@@ -3368,7 +3414,8 @@ fn forfeited_premium_never_pays_a_victim_more_than_the_proven_harm() {
     w.resolve(challenge_id);
 
     // The reserve covered the harm, so the step-1 draw equals `harm`. R2 sends
-    // the draw to the treasury rather than to a victim. The cap is `arbitrated_harm - victim_pool`, and a predicate
+    // the draw to the treasury rather than to a victim. The cap is
+    // `arbitrated_harm - victim_pool - slash_to_victims`, and a predicate
     // proof has no arbitrated harm, so the cap would be zero here even had the
     // reserve fallen short.
     assert_eq!(w.balance(&w.victim), 0);
@@ -3678,12 +3725,16 @@ fn two_claimants_with_enough_collateral_are_both_paid_in_full() {
 ///   harm     = $600 + $400            = $1,000
 ///   collateral = reserve $100 + allocation $600 = $700
 ///   payable  = min(1,000, 700)        = $700
-///   victims  = the whole $100 reserve, split 60/40 by proven harm
-///   slash    = $600, the whole allocation, to the treasury
+///   reserve draw = min(700, 100)      = $100, all of it to the victims, 60/40
+///   fee      = min(100, 100 - 100)    = $0
+///   slash    = min(700 - 100, 600)    = $600, the whole allocation
+///   slash to victims = min(600, 1,000 - 100) = $600, split 60/40 → $360 / $240
+///   slash to treasury = 600 - 600     = $0
+///   victims  = $60 + $360 = $420 and $40 + $240 = $280
 ///
-/// $700 of collateral goes out and $700 is accounted for. Nothing is stranded
-/// in the vault and nothing is minted to cover the $300 of harm that no
-/// collateral stands behind.
+/// $700 of collateral goes out and $700 is accounted for, all of it to the
+/// assessed victims. Nothing is stranded in the vault and nothing is minted to
+/// cover the $300 of harm that no collateral stands behind.
 #[test]
 fn two_claimants_short_of_collateral_are_paid_pro_rata_to_the_stroop() {
     let deposit = 100_0000000i128; // $100
@@ -3698,23 +3749,32 @@ fn two_claimants_short_of_collateral_are_paid_pro_rata_to_the_stroop() {
     assert!(w.verdict_of(a) == CmVerdict::ChallengeWins);
     assert!(w.verdict_of(b) == CmVerdict::ChallengeWins);
 
-    // 60/40 of the reserve, exactly in proportion to proven harm.
-    let paid_a = 60_0000000i128;
-    let paid_b = 40_0000000i128;
-    assert_eq!(w.balance(&w.victim), paid_a);
-    assert_eq!(w.balance(&w.victim2), paid_b);
+    // 60/40 of the reserve, exactly in proportion to proven harm...
+    let reserve_a = 60_0000000i128;
+    let reserve_b = 40_0000000i128;
+    // ...and 60/40 of the slash, because the reserve left $900 of the assessed
+    // harm unpaid and the $600 slash fits inside that.
+    let slash = ALLOCATION;
+    let slash_a = 360_0000000i128;
+    let slash_b = 240_0000000i128;
+    assert_eq!(w.balance(&w.victim), reserve_a + slash_a);
+    assert_eq!(w.balance(&w.victim2), reserve_b + slash_b);
 
     // NO DUST STRANDED: the reserve is empty, and what left it is exactly what
-    // the victims received.
-    assert_eq!(paid_a + paid_b, deposit);
+    // the victims received from step 1.
+    assert_eq!(reserve_a + reserve_b, deposit);
     assert_eq!(w.reserve_of(cert_id), 0);
     assert_eq!(w.balance(&w.vault), 0);
 
     // NONE CONJURED: total outflow is the collateral and not a stroop more,
-    // even though $1,000 of harm was proven against it.
-    let slash = ALLOCATION;
-    assert_eq!(w.balance(&w.treasury), slash);
-    assert_eq!(paid_a + paid_b + slash, deposit + ALLOCATION);
+    // even though $1,000 of harm was proven against it — and none of it is
+    // left over for the treasury.
+    assert_eq!(slash_a + slash_b, slash);
+    assert_eq!(w.balance(&w.treasury), 0);
+    assert_eq!(
+        w.balance(&w.victim) + w.balance(&w.victim2),
+        deposit + ALLOCATION
+    );
     assert_eq!(w.staking().get_stake(&w.auditor), AUDITOR_STAKE - slash);
 
     // The fee is a share of the reserve, and the reserve was exhausted by the
@@ -3728,7 +3788,8 @@ fn two_claimants_short_of_collateral_are_paid_pro_rata_to_the_stroop() {
 /// could go.**
 ///
 /// $1 of reserve split between claims of $1 and $2 of harm is 3333333 and
-/// 6666666 stroops: one stroop short. Handing the odd stroop to "the largest
+/// 6666666 stroops: one stroop short. The $2 slash, split the same way, is
+/// 6666666 and 13333333: one stroop short again. Handing the odd stroop to "the largest
 /// claim" or "the first claim" would make a payout depend on a tie-break, and a
 /// tie-break is ordering value — the exact thing this window exists to destroy.
 /// The treasury is not a party to the window and cannot be gamed into being
@@ -3742,16 +3803,31 @@ fn the_pro_rata_remainder_goes_to_the_treasury_and_never_goes_missing() {
     assessed_claim(&w, cert_id, &w.challenger2, &w.victim2, 2_0000000);
     w.settle_window(cert_id);
 
-    let paid_a = 3_333_333i128;
-    let paid_b = 6_666_666i128;
-    assert_eq!(w.balance(&w.victim), paid_a);
-    assert_eq!(w.balance(&w.victim2), paid_b);
-    assert_eq!(paid_a + paid_b, deposit - 1);
-
-    // The missing stroop is in the treasury, alongside the $2 slash — not left
-    // behind in the vault, and not created out of nothing.
+    //   total harm       = 1 + 2                    = $3
+    //   payable          = min(3, 1 + 600)          = $3
+    //   reserve draw     = min(3, 1)                = $1  -> victims, pro rata
+    //       victim  = 1e7 * 1 / 3 = 3_333_333,  victim2 = 1e7 * 2 / 3 = 6_666_666
+    //       remainder 1e7 - 9_999_999            = 1 stroop -> treasury
+    //   fee              = min(0.3, 1 - 1)          = $0
+    //   slash            = min(3 - 1, 600)          = $2
+    //   slash to victims = min(2, 3 - 1)            = $2  -> victims, pro rata
+    //       victim  = 2e7 * 1 / 3 = 6_666_666,  victim2 = 2e7 * 2 / 3 = 13_333_333
+    //       remainder 2e7 - 19_999_999           = 1 stroop -> treasury
+    let reserve_a = 3_333_333i128;
+    let reserve_b = 6_666_666i128;
+    let slash_a = 6_666_666i128;
+    let slash_b = 13_333_333i128;
+    assert_eq!(reserve_a + reserve_b, deposit - 1);
     let slash = 2_0000000i128;
-    assert_eq!(w.balance(&w.treasury), slash + 1);
+    assert_eq!(slash_a + slash_b, slash - 1);
+    assert_eq!(w.balance(&w.victim), reserve_a + slash_a);
+    assert_eq!(w.balance(&w.victim2), reserve_b + slash_b);
+
+    // The two missing stroops — one from each split — are in the treasury, and
+    // nothing else is: not left behind in the vault or in the ChallengeManager,
+    // and not created out of nothing.
+    assert_eq!(w.balance(&w.treasury), 2);
+    assert_eq!(w.balance(&w.challenge_manager), 0);
     assert_eq!(w.reserve_of(cert_id), 0);
     assert_eq!(w.balance(&w.vault), 0);
     assert_eq!(w.total_in_the_system(), FUNDING * 5);
@@ -5015,9 +5091,9 @@ fn the_arbiter_can_veto_a_true_insufficient_reserve_proof_and_burn_the_bond() {
     );
 
     // The fraud is dead, the auditor is slashed, and the honest challenger did
-    // not pay for being right. The slash goes to the treasury, as every slash
-    // does, and R2 means the predicate proof pays no victim — the arbiter
-    // cannot withhold the slash either.
+    // not pay for being right. R2 means the predicate proof assesses no
+    // victim, so the whole slash goes to the treasury — and the arbiter cannot
+    // withhold the slash either.
     assert_eq!(w.allocation_of(cert_id), 0);
     assert_eq!(w.balance(&w.treasury), ALLOCATION);
     assert_eq!(w.balance(&w.victim), 0);
@@ -5059,15 +5135,18 @@ fn the_arbiter_may_raise_a_predicate_harm_but_never_invent_or_erase_one() {
 
     w.settle_window(cert_id);
     assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
-    //   payable = min(1400, 200 + 600)  = $800
-    //   victim  = min(800, 200)         = $200  <- the operator's own reserve
-    //   slash   = 800 - 200             = $600  <- the treasury, the whole alloc
+    //   payable          = min(1400, 200 + 600)   = $800
+    //   reserve draw     = min(800, 200)          = $200  -> victim
+    //   fee              = min(140, 200 - 200)    = $0
+    //   slash            = min(800 - 200, 600)    = $600  <- the whole alloc
+    //   slash to victims = min(600, 1400 - 200)   = $600  -> victim
+    //   slash to treasury = 600 - 600             = $0
     //
     // And the raise is what made the victim compensable at all: R2 pays a
-    // predicate claim nothing, so without the arbiter's number this $200 would
-    // have gone to the treasury with the rest.
-    assert_eq!(w.balance(&w.victim), deposit);
-    assert_eq!(w.balance(&w.treasury), ALLOCATION);
+    // predicate claim nothing, so without the arbiter's number the $200 draw
+    // and the whole $600 slash would have gone to the treasury.
+    assert_eq!(w.balance(&w.victim), deposit + ALLOCATION);
+    assert_eq!(w.balance(&w.treasury), 0);
     assert_eq!(w.allocation_of(cert_id), 0);
     assert_eq!(w.reserve_of(cert_id), 0);
     assert_eq!(w.total_in_the_system(), FUNDING * 5);
