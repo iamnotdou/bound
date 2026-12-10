@@ -1146,3 +1146,71 @@ fn two_agents_cannot_share_a_certificate_and_the_float_stays_per_certificate() {
     // The second agent is not this certificate's to sweep.
     assert!(w.router.try_clawback(&CERT, &agent2).is_err());
 }
+
+/// Float 0, the agent holding only a customer's money. A self-transfer must not
+/// launder that money into the float: the outflow side has nothing to reduce,
+/// so the inflow side must not add anything back. Otherwise one
+/// `transfer(agent, agent, x)` would let the next clawback sweep the customer.
+/// (`spent` still counts the self-transfer: a tracked payer's routed flow.)
+#[test]
+fn a_self_transfer_cannot_turn_a_customers_payment_into_float() {
+    let w = World::new();
+    let customer = w.addr();
+    w.router.enroll(&w.agent, &CERT, &CAP);
+    w.mint(&customer, 200_0000000);
+    w.router.deposit(&customer, &100_0000000);
+    w.router.transfer(&customer, &w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 0);
+
+    w.router.transfer(&w.agent, &w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 0);
+    assert_eq!(w.router.balance(&w.agent), 100_0000000);
+    assert_eq!(w.router.spent(&CERT), 100_0000000);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 0);
+    assert_eq!(w.router.balance(&w.agent), 100_0000000);
+}
+
+/// The same laundering attempt through an approved spender.
+#[test]
+fn a_self_transfer_from_cannot_turn_a_customers_payment_into_float() {
+    let w = World::new();
+    let customer = w.addr();
+    let spender = w.addr();
+    w.router.enroll(&w.agent, &CERT, &CAP);
+    w.mint(&customer, 200_0000000);
+    w.router.deposit(&customer, &100_0000000);
+    w.router.transfer(&customer, &w.agent, &100_0000000);
+    w.router
+        .approve(&w.agent, &spender, &100_0000000, &1_000u32);
+
+    w.router
+        .transfer_from(&spender, &w.agent, &w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 0);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 0);
+    assert_eq!(w.router.balance(&w.agent), 100_0000000);
+}
+
+/// A partly clamped self-transfer leaves the float where it was: float 10 of
+/// committed money, 100 of customer money, a self-transfer of 100 reduces by
+/// the 10 that was there and adds back exactly that 10.
+#[test]
+fn a_partly_clamped_self_transfer_leaves_the_float_unchanged() {
+    let w = World::new();
+    let customer = w.addr();
+    w.enrolled(10_0000000);
+    w.mint(&customer, 200_0000000);
+    w.router.deposit(&customer, &100_0000000);
+    w.router.transfer(&customer, &w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 10_0000000);
+
+    w.router.transfer(&w.agent, &w.agent, &100_0000000);
+    assert_eq!(w.router.float(&CERT), 10_0000000);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 10_0000000);
+    assert_eq!(w.router.balance(&w.agent), 100_0000000);
+}

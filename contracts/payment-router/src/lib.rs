@@ -152,8 +152,8 @@ pub enum DataKey {
     Cert(u64),
     /// The operator's committed capital still out with this certificate's agent
     /// (at most one: `enroll` admits only the Registry's agent): the agent's
-    /// deposits plus what the operator, or the same certificate's agent, paid
-    /// in, less every outflow, clamped at zero. Third-party payments and
+    /// deposits plus what the operator paid in, less every outflow, clamped at
+    /// zero (an agent paying itself nets to no change). Third-party payments and
     /// pre-enrollment balance never enter it, so it can be less than the
     /// agent's balance. It is what `clawback` may take back.
     Float(u64),
@@ -430,9 +430,10 @@ impl PaymentRouter {
     /// without clawback, `withdraw`, `transfer` and `burn` from the agent's
     /// balance all need the agent's own authorization — granted by the agent's
     /// consent at `enroll`, and it is bounded by the float: value the agent
-    /// `deposit`ed, plus value the operator (or another agent of the same
-    /// certificate) paid in, less everything the agent has paid out, clamped at
-    /// zero. A customer's payment to the agent, a payment from an agent of
+    /// `deposit`ed, plus value the operator paid in, less everything the agent
+    /// has paid out, clamped at zero; a self-transfer leaves it unchanged, so
+    /// it cannot turn other money into float. A customer's payment to the
+    /// agent, a payment from an agent of
     /// another certificate, and a balance held from before enrolling never
     /// enter the float, so they stay with the agent. Outflows reduce the float
     /// first, so when the agent spends, the operator's money is treated as
@@ -499,11 +500,19 @@ impl PaymentRouter {
         // path uses: it leaves the agent's certificate (by exactly `amount`,
         // since `amount` never exceeds it), and lands on the operator's
         // certificate only if the operator is themselves an enrolled agent
-        // somewhere and `is_committed` says so (they normally are not).
-        Self::reduce_float(&env, cert_id, amount);
+        // somewhere, and then only by what `committed_inflow` allows (they
+        // normally are not enrolled at all).
+        let reduced = Self::reduce_float(&env, cert_id, amount);
         if let Some(e) = Self::tracked(&env, &cfg.operator) {
-            if Self::is_committed(&env, &agent, Some(&enrollment), e.cert_id) {
-                Self::raise_float(&env, e.cert_id, amount);
+            let inflow = Self::committed_inflow(
+                &env,
+                &agent,
+                Some((&enrollment, reduced)),
+                e.cert_id,
+                amount,
+            );
+            if inflow > 0 {
+                Self::raise_float(&env, e.cert_id, inflow);
             }
         }
 
@@ -718,21 +727,32 @@ impl PaymentRouter {
         // The meter. Only a tracked payer moves the counter: an untracked
         // address is not under any certificate's covenant, so its flow is not
         // that certificate's evidence.
-        let payer = Self::tracked(env, from);
-        if let Some(e) = &payer {
-            Self::meter(env, e, to, amount);
-            Self::reduce_float(env, e.cert_id, amount);
-        }
+        //
+        // A self-transfer (`from == to`) is still metered: it is routed flow by
+        // a tracked payer, and `spent` is gross flow. Its float effect nets to
+        // zero (see `committed_inflow`).
+        let payer = Self::tracked(env, from).map(|e| {
+            Self::meter(env, &e, to, amount);
+            let reduced = Self::reduce_float(env, e.cert_id, amount);
+            (e, reduced)
+        });
         if let Some(e) = Self::tracked(env, to) {
-            // Value arriving at a tracked agent is float only when it is the
-            // operator's committed capital (see `is_committed`); a third
-            // party's payment is the agent's, and stays out of the float so a
-            // clawback cannot take it. Committed inflow is counted but not
+            // Value arriving at a tracked agent is float only to the extent it
+            // is the operator's committed capital (see `committed_inflow`); a
+            // third party's payment is the agent's, and stays out of the float
+            // so a clawback cannot take it. Committed inflow is counted but not
             // cap-checked: refusing an inbound payment would make an honest
             // agent unable to be paid. The cap constrains only what agents
             // `deposit`, so the float can end up above the cap.
-            if Self::is_committed(env, from, payer.as_ref(), e.cert_id) {
-                Self::raise_float(env, e.cert_id, amount);
+            let inflow = Self::committed_inflow(
+                env,
+                from,
+                payer.as_ref().map(|(p, r)| (p, *r)),
+                e.cert_id,
+                amount,
+            );
+            if inflow > 0 {
+                Self::raise_float(env, e.cert_id, inflow);
             }
         }
 
@@ -935,18 +955,37 @@ impl PaymentRouter {
         Self::bump(env, &DataKey::Float(cert_id));
     }
 
-    /// Whether value `from` sends to an agent of `to_cert` is that certificate's
-    /// committed float: true when the payer is the certificate's operator, or
-    /// an agent of the same certificate (whose own float was just reduced by
-    /// the same amount, so the move nets out). Anyone else's payment — a
-    /// customer, an untracked address, an agent of another certificate even
-    /// under the same operator — is not, because the operator did not commit
-    /// it to this certificate.
-    fn is_committed(env: &Env, from: &Address, payer: Option<&Enrollment>, to_cert: u64) -> bool {
-        if payer.is_some_and(|p| p.cert_id == to_cert) {
-            return true;
+    /// How much of `amount`, sent by `from` to an agent of `to_cert`, is that
+    /// certificate's committed float.
+    ///
+    /// - The payer is an agent of the same certificate: only `reduced`, what
+    ///   the payer's outflow actually took off this float. Since a certificate
+    ///   has one agent, that is a self-transfer (directly or via
+    ///   `transfer_from`). `reduce_float` clamps at zero, so the outflow may
+    ///   have taken off less than `amount`; adding back only what it took keeps
+    ///   the float unchanged. Adding back `amount` would let one self-transfer
+    ///   launder a customer's payment into float for the next clawback.
+    /// - The payer is the certificate's operator: all of `amount`.
+    /// - Anyone else — a customer, an untracked address, an agent of another
+    ///   certificate even under the same operator: nothing, because the
+    ///   operator did not commit it to this certificate.
+    fn committed_inflow(
+        env: &Env,
+        from: &Address,
+        payer: Option<(&Enrollment, i128)>,
+        to_cert: u64,
+        amount: i128,
+    ) -> i128 {
+        if let Some((p, reduced)) = payer {
+            if p.cert_id == to_cert {
+                return reduced;
+            }
         }
-        *from == Self::cert_config(env, to_cert).operator
+        if *from == Self::cert_config(env, to_cert).operator {
+            amount
+        } else {
+            0
+        }
     }
 
     fn raise_float(env: &Env, cert_id: u64, amount: i128) {
@@ -962,11 +1001,14 @@ impl PaymentRouter {
     /// zero here is what keeps that outflow from driving the float negative,
     /// which would hand later deposits headroom beyond the cap and later
     /// clawbacks less than nothing to take.
-    fn reduce_float(env: &Env, cert_id: u64, amount: i128) {
-        let next = Self::float(env.clone(), cert_id)
-            .saturating_sub(amount)
-            .max(0);
+    ///
+    /// Returns how much was actually taken off the float (`amount`, or less if
+    /// the clamp applied), which `committed_inflow` needs.
+    fn reduce_float(env: &Env, cert_id: u64, amount: i128) -> i128 {
+        let current = Self::float(env.clone(), cert_id);
+        let next = current.saturating_sub(amount).max(0);
         Self::set_float(env, cert_id, next);
+        current - next
     }
 
     fn supply_of(env: &Env) -> i128 {
