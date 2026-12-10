@@ -150,12 +150,15 @@ pub enum DataKey {
     /// agent -> Enrollment. Presence is what "tracked" means (§8).
     Enrolled(Address),
     Cert(u64),
-    /// The operator's committed capital still out with this certificate's agent
-    /// (at most one: `enroll` admits only the Registry's agent): the agent's
+    /// Capital committed to this certificate and still out with its agent (at
+    /// most one: `enroll` admits only the Registry's agent): the agent's
     /// deposits plus what the operator paid in, less every outflow, clamped at
-    /// zero (an agent paying itself nets to no change). Third-party payments and
-    /// pre-enrollment balance never enter it, so it can be less than the
-    /// agent's balance. It is what `clawback` may take back.
+    /// zero. Only those two acts commit. A `deposit` is the agent's own
+    /// authorized act of committing USDC, so whatever it deposits counts,
+    /// whatever its origin. Third-party payments and pre-enrollment balance do
+    /// not enter it on arrival, and a self-transfer, which commits nothing,
+    /// leaves it unchanged; so it can be less than the agent's balance. It is
+    /// what `clawback` may take back.
     Float(u64),
     /// Cumulative gross flow routed by this certificate's agents. Monotone.
     Spent(u64),
@@ -431,14 +434,18 @@ impl PaymentRouter {
     /// balance all need the agent's own authorization — granted by the agent's
     /// consent at `enroll`, and it is bounded by the float: value the agent
     /// `deposit`ed, plus value the operator paid in, less everything the agent
-    /// has paid out, clamped at zero; a self-transfer leaves it unchanged, so
-    /// it cannot turn other money into float. A customer's payment to the
-    /// agent, a payment from an agent of
-    /// another certificate, and a balance held from before enrolling never
-    /// enter the float, so they stay with the agent. Outflows reduce the float
-    /// first, so when the agent spends, the operator's money is treated as
-    /// spent before anyone else's: the float can understate what the operator
-    /// still has out, never overstate it.
+    /// has paid out, clamped at zero. Those are the only two acts that commit
+    /// money. A deposit commits whatever the agent deposits, whatever its
+    /// origin: it needs the agent's own authorization, so an agent that
+    /// withdraws a customer's payment and deposits it again has chosen to put
+    /// it within reach of this sweep. A self-transfer commits nothing and
+    /// leaves the float unchanged. A customer's payment to the agent, a payment
+    /// from an agent of another certificate, and a balance held from before
+    /// enrolling do not enter the float when they arrive, so unless the agent
+    /// deposits them they stay with the agent. Outflows reduce the float first,
+    /// so when the agent spends, committed money is treated as spent before
+    /// anyone else's: the float can understate what is still committed, never
+    /// overstate it.
     ///
     /// **One agent per certificate.** The float is kept per certificate, not
     /// per agent, but `enroll` admits only the Registry's agent for the
@@ -550,6 +557,12 @@ impl PaymentRouter {
     // -----------------------------------------------------------------------
 
     /// Move underlying USDC into custody and credit an equal internal balance.
+    ///
+    /// For an enrolled agent, a deposit is its deliberate act of committing
+    /// USDC to the certificate: the whole amount joins the float (subject to
+    /// the cap) and becomes reachable by `clawback`, whatever the USDC's origin.
+    /// An agent that withdraws a customer's payment and deposits it again has
+    /// committed it.
     ///
     /// This one MAY call the SAC — only `transfer` is constrained by x402.
     pub fn deposit(env: Env, from: Address, amount: i128) {
