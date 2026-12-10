@@ -492,7 +492,7 @@ impl ChallengeManager {
         // ---- DESIGN-V2 §2, mechanism 1: evaluate at filing ----------------
         let (proven, harm, adjudicated) = match proof_type {
             ProofType::InsufficientReserve => {
-                let short = Self::reserve_shortfall(&env, cert_id);
+                let short = Self::insufficient_reserve_harm(&env, cert_id);
                 (short > 0, short, true)
             }
             // Both hygiene predicates: true or false is provable now, but the
@@ -1185,7 +1185,7 @@ impl ChallengeManager {
     /// recorded value stands.
     fn live_predicate(env: &Env, ch: &Challenge) -> bool {
         match ch.proof_type {
-            ProofType::InsufficientReserve => Self::reserve_shortfall(env, ch.cert_id) > 0,
+            ProofType::InsufficientReserve => Self::insufficient_reserve_harm(env, ch.cert_id) > 0,
             ProofType::BoundExceeded => Self::verify_bound_exceeded(env, ch.cert_id),
             ProofType::ExpiredCertificate => Self::verify_expired_certificate(env, ch.cert_id),
             ProofType::FakeSignature => ch.proven,
@@ -1202,11 +1202,37 @@ impl ChallengeManager {
         Self::record(env, challenge_id, &ch, Verdict::ChallengeFails);
     }
 
-    /// On-chain proof, and its quantity in one read: how far this
-    /// certificate's reserve falls short of what it claims.
+    /// The `InsufficientReserve` predicate and its quantity: the reserve
+    /// shortfall of an ATTESTED certificate, and zero for any other.
     ///
-    /// Zero means no shortfall, so `> 0` is the predicate and the value itself
-    /// is the harm. Keeping the two together means the predicate and the number
+    /// Before `attest` there is no promise to break. A published certificate
+    /// is unfunded until its operator deposits, and that is exactly the gap
+    /// `attest`'s own funding check (DESIGN-V2 §4) covers: an auditor cannot
+    /// sign a certificate whose reserve is short. Without this gate the bare
+    /// shortfall was true for every certificate between `publish` and the
+    /// first deposit, so anyone could freeze one, wait out the window and
+    /// have settlement invalidate it, bond refunded, for the price of gas.
+    ///
+    /// The status is read before the vault, and both the filing evaluation in
+    /// `challenge` and the cure check in `live_predicate` go through here, so
+    /// the two cannot disagree about which certificates the proof applies to.
+    /// A certificate only leaves `Verified` by being invalidated, and that
+    /// happens in settlement after every `live_predicate` call for the window
+    /// has run; `Settled` then refuses any later claim, so nothing
+    /// re-evaluates the predicate against a certificate settlement killed.
+    fn insufficient_reserve_harm(env: &Env, cert_id: u64) -> i128 {
+        if !Self::cert_is_verified(env, cert_id) {
+            return 0;
+        }
+        Self::reserve_shortfall(env, cert_id)
+    }
+
+    /// The raw comparison behind `insufficient_reserve_harm`: how far this
+    /// certificate's reserve falls short of what it claims, whatever its
+    /// status. Call the gated function, not this one, for the proof.
+    ///
+    /// Zero means no shortfall, so for an attested certificate `> 0` is the
+    /// predicate and the value itself is the harm. Keeping the two together means the predicate and the number
     /// it sizes can never be evaluated at two different ledgers, which is
     /// precisely the drift DESIGN-V2 §2 is about.
     ///
@@ -2175,6 +2201,144 @@ mod tests {
         env.mock_all_auths();
         let (client, _) = init_client(&env);
         client.close_window(&99u64);
+    }
+
+    // ---- InsufficientReserve needs an attested certificate --------------
+
+    /// Stubs for the reserve-proof tests, in their own module because a
+    /// `#[contractimpl]` function name may appear only once per module and
+    /// `RegistryStub` above already defines `set_claim_freeze`.
+    mod reserve_stubs {
+        use soroban_sdk::{contract, contractimpl, contracttype, Env};
+
+        /// A Registry stub with just what `challenge` reads for an
+        /// `InsufficientReserve` claim: the settlement deadline, the claimed
+        /// reserve and the attestation status. The status is settable so one
+        /// stub serves both the Pending and the Verified case.
+        #[contract]
+        pub struct CertRegistryStub;
+
+        #[contracttype]
+        enum StubKey {
+            Verified,
+        }
+
+        #[contractimpl]
+        impl CertRegistryStub {
+            pub fn set_verified(env: Env, verified: bool) {
+                env.storage().instance().set(&StubKey::Verified, &verified);
+            }
+            pub fn is_cert_verified(env: Env, _cert_id: u64) -> bool {
+                env.storage()
+                    .instance()
+                    .get(&StubKey::Verified)
+                    .unwrap_or(false)
+            }
+            pub fn get_cert_reserve(_env: Env, _cert_id: u64) -> i128 {
+                10_000_0000000
+            }
+            pub fn get_cert_settlement_deadline(_env: Env, _cert_id: u64) -> u64 {
+                u64::MAX
+            }
+            pub fn set_claim_freeze(_env: Env, _cert_id: u64, _until: u64) {}
+        }
+
+        /// A reserve vault holding nothing for any certificate: the state of
+        /// a certificate between `publish` and the operator's first deposit.
+        #[contract]
+        pub struct EmptyVaultStub;
+
+        #[contractimpl]
+        impl EmptyVaultStub {
+            pub fn get_balance(_env: Env, _cert_id: u64) -> i128 {
+                0
+            }
+        }
+    }
+    use reserve_stubs::{CertRegistryStub, CertRegistryStubClient, EmptyVaultStub};
+
+    /// A ChallengeManager wired to the two stubs and a real token, plus a
+    /// challenger funded for one minimum bond.
+    fn init_reserve_case(
+        env: &Env,
+        verified: bool,
+    ) -> (ChallengeManagerClient<'_>, Address, Address) {
+        let registry = env.register(CertRegistryStub, ());
+        CertRegistryStubClient::new(env, &registry).set_verified(&verified);
+        let vault = env.register(EmptyVaultStub, ());
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(env))
+            .address();
+
+        let contract_id = env.register(ChallengeManager, ());
+        let client = ChallengeManagerClient::new(env, &contract_id);
+        client.initialize(
+            &registry,
+            &Address::generate(env),
+            &vault,
+            &Address::generate(env),
+            &token,
+            &Address::generate(env),
+            &Address::generate(env),
+            &100_0000000i128,
+        );
+
+        let challenger = Address::generate(env);
+        token::StellarAssetClient::new(env, &token).mint(&challenger, &100_0000000i128);
+        (client, challenger, token)
+    }
+
+    /// A published certificate nobody has attested yet carries no promise to
+    /// break: its reserve is unfunded because funding is what `attest` checks
+    /// for, not because anyone defaulted. An `InsufficientReserve` claim
+    /// against it is false at filing, so it is rejected on the spot — no
+    /// window, no freeze, bond forfeited — rather than proven, which would
+    /// let anyone invalidate any certificate in the publish-to-fund gap for
+    /// the price of gas.
+    #[test]
+    fn test_insufficient_reserve_against_an_unattested_cert_is_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, challenger, token) = init_reserve_case(&env, false);
+
+        let id = client.challenge(
+            &challenger,
+            &1u64,
+            &ProofType::InsufficientReserve,
+            &Address::generate(&env),
+            &100_0000000i128,
+        );
+
+        let ch = client.get_challenge(&id);
+        assert!(!ch.proven);
+        assert_eq!(ch.harm, 0);
+        assert!(ch.verdict == Verdict::ChallengeFails);
+        assert!(client.get_window(&1u64).is_none());
+        assert_eq!(client.get_bonds_held(), 0);
+        assert_eq!(token::Client::new(&env, &token).balance(&challenger), 0);
+    }
+
+    /// The control: the same empty vault behind an ATTESTED certificate is a
+    /// real shortfall, proven at filing, and opens a window.
+    #[test]
+    fn test_insufficient_reserve_against_an_attested_cert_is_proven() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, challenger, _token) = init_reserve_case(&env, true);
+
+        let id = client.challenge(
+            &challenger,
+            &1u64,
+            &ProofType::InsufficientReserve,
+            &Address::generate(&env),
+            &100_0000000i128,
+        );
+
+        let ch = client.get_challenge(&id);
+        assert!(ch.proven);
+        assert_eq!(ch.harm, 10_000_0000000);
+        assert!(ch.verdict == Verdict::Pending);
+        assert!(client.get_window(&1u64).is_some());
     }
 
     /// The window is 72 hours of ledger time, and it is published so a client
