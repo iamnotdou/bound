@@ -6,9 +6,10 @@
 // the issuer — and an issuer holds no trustline to its own asset, so only the
 // four non-issuer accounts were ever trustlined. The anchor deployment flips
 // that: the asset is issued by the anchor (GBBD47IF…), so the operator is an
-// ordinary holder and needs a trustline like everyone else. It also receives
-// the protocol fee share, because `.env.anchor` omits TREASURY_ADDRESS and
-// deploy-all.ts falls back to the operator.
+// ordinary holder and needs a trustline like everyone else. So do the arbiter
+// and the treasury: deploy-all.ts requires both as accounts of their own (never
+// the operator), and the treasury receives the protocol fee share on every
+// `pay_premium`, so without a trustline every operator's premium payment fails.
 //
 // Classic assets cannot be received without a trustline, and the anchor
 // reports `claimable_balances: false`, so it will not route around a missing
@@ -19,7 +20,15 @@ import { readEnv, changeTrust } from "./lib";
 
 const ANCHOR_USDC = "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 const HORIZON = "https://horizon-testnet.stellar.org";
-const ROLES = ["OPERATOR", "AGENT", "AUDITOR", "CHALLENGER", "COUNTERPARTY"] as const;
+const ROLES = [
+  "OPERATOR",
+  "AGENT",
+  "AUDITOR",
+  "CHALLENGER",
+  "COUNTERPARTY",
+  "ARBITER",
+  "TREASURY",
+] as const;
 
 const [code, issuer] = ANCHOR_USDC.split(":");
 
