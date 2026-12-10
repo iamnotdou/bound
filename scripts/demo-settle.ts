@@ -68,8 +68,8 @@ async function main() {
 
     // Anyone may call this. The challenger does here only because they are the
     // party in this story with a reason to be watching the clock.
-    await bound.closeClaimWindow(challenger, certId);
-    ok("window closed — every admitted claim settled in one transaction");
+    const calls = await bound.closeClaimWindow(challenger, certId);
+    ok(`window closed — every admitted claim settled, in ${calls} close_window call(s)`);
   }
 
   // ---------------------------------------------------------------------------

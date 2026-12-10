@@ -439,14 +439,26 @@ export class BoundClient {
   }
 
   /**
-   * Close a certificate's claim window once it has lapsed, settling every
-   * admitted claim at once. Permissionless — any funded signer may call it, and
-   * nobody is paid for doing so; the incentive is that no claimant is paid until
-   * someone does. Replaces v1's per-challenge `resolve`, which settled the first
-   * claim and foreclosed every honest one behind it.
+   * Close a certificate's claim window once it has lapsed, and keep calling
+   * until it is fully settled. Permissionless — any funded signer may call it,
+   * and nobody is paid for doing so; the incentive is that no claimant is paid
+   * until someone does. Replaces v1's per-challenge `resolve`, which settled the
+   * first claim and foreclosed every honest one behind it.
+   *
+   * A window is settled in bounded steps so that no number of claims can make
+   * it unsettleable: each `close_window` call does one step, and the window
+   * stays open (`windowClosesAt` non-zero, certificate frozen) until the last
+   * one. A contract that still settles in a single call simply finishes on the
+   * first iteration. Returns the number of calls made.
    */
-  async closeClaimWindow(signer: Keypair, certId: bigint) {
-    return send(() => this.challenges(signer).close_window({ cert_id: certId }));
+  async closeClaimWindow(signer: Keypair, certId: bigint, maxCalls = 64): Promise<number> {
+    for (let calls = 1; calls <= maxCalls; calls++) {
+      await send(() => this.challenges(signer).close_window({ cert_id: certId }));
+      if ((await this.windowClosesAt(certId)) === 0n) return calls;
+    }
+    throw new Error(
+      `claim window on certificate ${certId} still open after ${maxCalls} close_window calls`,
+    );
   }
 
   /** When a certificate's open claim window may be closed. 0 if none is open. */
