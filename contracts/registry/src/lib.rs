@@ -54,11 +54,13 @@ pub const CHALLENGE_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
 // is the operator, agent, auditor, arbiter or challenger who was already
 // paying for that call. The protocol never pays, and no read-only path is
 // turned into a state change — which is the deliberate residual: a certificate
-// that nobody transacts against at all for 120 days still archives. Publishing,
-// attesting and invalidation reset the certificate, the agent mapping and the
-// instance; a `set_claim_freeze` call (a proven claim, an arbiter's ruling, or
-// settlement lifting the freeze) resets the certificate, its freeze entry and
-// the instance, but not the agent mapping. Depositing or paying a premium
+// that nobody transacts against at all for 120 days still archives. Publishing
+// and attesting reset the certificate, the agent mapping and the instance;
+// invalidation resets the certificate and the instance, and the agent mapping
+// only while it still points at that certificate. A `set_claim_freeze` call (a
+// proven claim, an arbiter's ruling, or settlement lifting the freeze) resets
+// the certificate, its freeze entry and the instance, but not the agent
+// mapping. Depositing or paying a premium
 // resets only that vault's entries. Settlement can be triggered by anyone via
 // `ChallengeManager::close_window`, so its caller is a payer too.
 const LEDGERS_PER_DAY: u32 = 17_280;
@@ -563,6 +565,10 @@ impl Registry {
         // freeze, so keep the certificate reachable for as long as the freeze
         // entry is. (This bump also makes the call fail for a cert id that was
         // never published.)
+        //
+        // It deliberately does not read or bump `AgentCert`: this sits on the
+        // challenge and settlement path, and a read of a mapping that a
+        // republish moved to a since-quiet certificate would abort there.
         Self::bump(&env, &DataKey::Certificate(cert_id));
     }
 
@@ -594,6 +600,19 @@ impl Registry {
         env.storage()
             .persistent()
             .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Bump `AgentCert(agent)` only if it still resolves to `cert_id`. After a
+    /// republish the mapping belongs to the newer certificate, whose own writes
+    /// keep it alive; invalidating the old one must not extend it on that
+    /// one's behalf. An absent mapping is skipped rather than bumped,
+    /// because `extend_ttl` on a missing key fails.
+    fn bump_mapping_if_current(env: &Env, agent: &Address, cert_id: u64) {
+        let key = DataKey::AgentCert(agent.clone());
+        let current: Option<u64> = env.storage().persistent().get(&key);
+        if current == Some(cert_id) {
+            Self::bump(env, &key);
+        }
     }
 
     fn claim_freeze(env: &Env, cert_id: u64) -> u64 {
@@ -676,7 +695,7 @@ impl Registry {
 
         Self::bump_instance(&env);
         Self::bump(&env, &DataKey::Certificate(cert_id));
-        Self::bump(&env, &DataKey::AgentCert(cert.agent));
+        Self::bump_mapping_if_current(&env, &cert.agent, cert_id);
     }
 }
 
@@ -1446,5 +1465,56 @@ mod tests {
             client.get_certificate(&cert_id).status,
             CertStatus::Verified
         );
+    }
+
+    /// The mock ChallengeManager is a contract address, so its `require_auth`
+    /// in `set_claim_freeze`/`invalidate` reads its instance. Nothing in these
+    /// tests bumps the mock, so keep it live across the long ledger jump below;
+    /// otherwise the call aborts on the *mock's* archived instance, not the
+    /// Registry's.
+    fn keep_mock_alive(env: &Env, id: &Address) {
+        env.as_contract(id, || {
+            env.storage().instance().extend_ttl(5_000_000, 5_000_000);
+        });
+    }
+
+    /// Invalidating a certificate that a republish has superseded must not
+    /// extend the agent's mapping, which now belongs to the newer certificate.
+    /// A freeze of the old certificate does not touch the mapping at all.
+    #[test]
+    fn test_invalidation_does_not_extend_a_moved_mapping() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, cm, _vault) = setup_with_mock(&env, true);
+        keep_mock_alive(&env, &cm);
+        env.ledger().set_timestamp(1000);
+
+        let operator = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let old = publish_cert(&client, &env, &operator, &agent);
+        let new = publish_cert(&client, &env, &operator, &agent);
+
+        env.ledger()
+            .set_sequence_number(TTL_EXTEND_TO - TTL_THRESHOLD + 1_000);
+        let mapping_ttl = || {
+            env.as_contract(&client.address, || {
+                env.storage()
+                    .persistent()
+                    .get_ttl(&DataKey::AgentCert(agent.clone()))
+            })
+        };
+
+        client.set_claim_freeze(&old, &0u64);
+        assert!(
+            mapping_ttl() < TTL_THRESHOLD,
+            "a freeze extended the agent mapping"
+        );
+
+        client.invalidate(&old);
+        assert!(
+            mapping_ttl() < TTL_THRESHOLD,
+            "a moved mapping was extended on behalf of the old certificate"
+        );
+        assert_eq!(client.get_cert_id(&agent), new);
     }
 }
