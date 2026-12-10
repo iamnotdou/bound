@@ -43,3 +43,6 @@ contracts/premium-vault/test_snapshots/
 # spans days, so unlike `pnpm run demo` it cannot keep the keypair in memory.
 .demo-run.json
 .expiry-run.json
+
+# ── Code-only mode (scripts/code-only.mjs): comment-free copy of contracts/ ──
+.code-only/
