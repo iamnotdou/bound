@@ -19,8 +19,9 @@ pub enum DataKey {
     Registry,
     Token,
     MinRegistrationStake,
-    /// Total capital this auditor has deposited: free + allocated. This is the
-    /// number the contract actually custodies for them.
+    /// Total capital held for this auditor: free + allocated, i.e. deposits
+    /// less withdrawals and slashes. This is the number the contract actually
+    /// custodies for them.
     Stake(Address),
     /// Sum of every live per-certificate allocation this auditor holds.
     /// `free = Stake - Allocated`, and free stake is what may be allocated to a
@@ -29,15 +30,18 @@ pub enum DataKey {
     /// Per-certificate allocation, in the style the ReserveVault adopted: the
     /// slice of an auditor's stake that stands behind exactly one certificate.
     /// A slash draws against this and nothing else, so one bad certificate can
-    /// never destroy an auditor's whole book.
+    /// never take more than the slice allocated to it (which is the whole book
+    /// only if the auditor allocated the whole book to it).
     Allocation(u64),
     AllocationAuditor(u64),
-    /// Ledger time at which this allocation may be freed by the auditor. Set by
-    /// the Registry on attest to the certificate's *settlement deadline*
-    /// (`expires_at + CHALLENGE_WINDOW`), not its expiry — see the comment on
-    /// `allocate`.
+    /// Ledger time before which this allocation may not be freed by the
+    /// auditor. Set by the Registry on attest to the certificate's *settlement
+    /// deadline* (`expires_at + CHALLENGE_WINDOW_SECONDS`), not its expiry — see
+    /// the comment on `allocate`. `release_allocation` treats it as a floor and
+    /// also reads the live deadline, which an open claim window can extend.
     AllocationUnlockAt(u64),
-    /// Informational: the latest unlock time across this auditor's allocations.
+    /// Informational: the latest `until` any of this auditor's allocations was
+    /// given. Only ever raised; freeing an allocation does not lower it.
     LockedUntil(Address),
 }
 
@@ -132,13 +136,13 @@ impl AuditorStaking {
     }
 
     /// Allocate `amount` of an auditor's free stake to one certificate, locked
-    /// until `until`. Only the Registry may call this — it does so inside
+    /// until at least `until`. Only the Registry may call this — it does so inside
     /// `attest`, so the moment an auditor vouches, a named slice of their
     /// capital is at risk for that certificate and cannot be pulled out from
     /// under the counterparty.
     ///
     /// `until` is the certificate's **settlement deadline**
-    /// (`expires_at + CHALLENGE_WINDOW`), not its expiry. A proof about
+    /// (`expires_at + CHALLENGE_WINDOW_SECONDS`), not its expiry. A proof about
     /// post-expiry activity only becomes provable after expiry; if the
     /// allocation unlocked at `expires_at` the proof would settle against an
     /// already-freed allocation every single time.
@@ -198,9 +202,10 @@ impl AuditorStaking {
 
         // All five entries have to outlive the certificate together. An
         // archived `AllocationAuditor` would abort every slash and every
-        // release, freezing the allocation for good; an archived `Allocated`
-        // would silently read back as zero the next time it was written from
-        // scratch, handing the auditor free stake they never had.
+        // release, freezing the allocation until the entry is restored; an
+        // archived `Allocated`
+        // would abort every later stake, withdrawal, allocation and
+        // registration check that reads it.
         Self::bump_instance(&env);
         Self::bump(&env, &DataKey::Allocation(cert_id));
         Self::bump(&env, &DataKey::AllocationAuditor(cert_id));
@@ -227,8 +232,9 @@ impl AuditorStaking {
             .unwrap_or(0)
     }
 
-    /// Informational: the latest settlement deadline across this auditor's
-    /// allocations. Nothing gates on it — an allocation is locked because it is
+    /// Informational: the latest settlement deadline any of this auditor's
+    /// allocations was given, including allocations already freed or retired
+    /// (it is never lowered). Nothing gates on it — an allocation is locked because it is
     /// allocated, not because of this timestamp.
     pub fn locked_until(env: Env, auditor: Address) -> u64 {
         env.storage()
@@ -240,8 +246,11 @@ impl AuditorStaking {
     /// Slash a certificate's allocation to the **treasury**, and nowhere else.
     ///
     /// The recipient is a parameter only so the ChallengeManager can pass the
-    /// treasury address it was initialized with; there is deliberately no path
-    /// that lets a challenger, a victim or an operator name themselves here.
+    /// treasury address it was initialized with. This function sends to
+    /// whatever address it is given; the guarantee lives in the
+    /// ChallengeManager, the only authorised caller, which has deliberately
+    /// no path that lets a challenger, a victim or an operator name themselves
+    /// here.
     /// Slashed stake must never be a prize, or manufacturing a true proof
     /// becomes a business model.
     ///
@@ -323,7 +332,7 @@ impl AuditorStaking {
 
         // The attest-time snapshot is a floor, not the answer. DESIGN-V2 §1
         // lets an open claim window push the certificate's settlement deadline
-        // out past `expires_at + CHALLENGE_WINDOW`, and the snapshot taken at
+        // out past `expires_at + CHALLENGE_WINDOW_SECONDS`, and the snapshot taken at
         // attestation cannot know about a window opened later. The live
         // deadline is read from the Registry every time and the later of the
         // two wins, so the auditor cannot free the allocation that a live
@@ -391,7 +400,7 @@ impl AuditorStaking {
     ///
     /// `extend_ttl` on a missing key is a host error, not a no-op, and several
     /// of this contract's keys are genuinely absent until the auditor first
-    /// allocates: `Allocated` and `LockedUntil` are only written by `allocate`.
+    /// allocates: `Allocated` and `LockedUntil` are first written by `allocate`.
     /// A blind bump would turn a plain `stake()` into a failed transaction.
     fn bump_if_present(env: &Env, key: &DataKey) {
         if env.storage().persistent().has(key) {
@@ -414,8 +423,8 @@ impl AuditorStaking {
     }
 
     /// The Registry owns the settlement deadline — `expires_at +
-    /// CHALLENGE_WINDOW`, extended by any open claim window — so the reserve
-    /// and this allocation can never drift apart.
+    /// CHALLENGE_WINDOW_SECONDS`, extended by any open claim window — so the
+    /// reserve and this allocation read the same live deadline.
     fn cert_settlement_deadline(env: &Env, cert_id: u64) -> u64 {
         let registry: Address = env.storage().instance().get(&DataKey::Registry).unwrap();
         env.invoke_contract(

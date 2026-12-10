@@ -50,7 +50,10 @@ impl FeeEscrow {
         Self::bump_instance(&env);
     }
 
-    // Operator deposits audit fee, specifies which auditor will receive it
+    // Operator deposits audit fee, specifies which auditor will receive it.
+    // There is one slot per contract: each call overwrites the stored operator,
+    // auditor and amount (it does not add to them), and any address can call
+    // it as its own operator.
     pub fn deposit(env: Env, operator: Address, auditor: Address, amount: i128) {
         operator.require_auth();
 
@@ -67,7 +70,9 @@ impl FeeEscrow {
         Self::bump_instance(&env);
     }
 
-    // Auditor calls this after attestation — collects their fee
+    // The auditor named by the latest deposit collects the fee. Nothing checks
+    // attestation, timing or open challenges. `Released` is never reset, so
+    // after one release no later deposit can be released.
     pub fn release_to_auditor(env: Env) {
         let auditor: Address = env.storage().instance().get(&DataKey::Auditor).unwrap();
         auditor.require_auth();
@@ -94,7 +99,8 @@ impl FeeEscrow {
         Self::bump_instance(&env);
     }
 
-    // ChallengeManager slashes fee to challenger if auditor committed fraud
+    // Only the ChallengeManager may slash the fee to the challenger. It never
+    // does: `ChallengeManager::settle_fraud` does not call it.
     pub fn slash_to_challenger(env: Env, challenger: Address) {
         let cm: Address = env
             .storage()
@@ -150,7 +156,8 @@ mod tests {
         let client = FeeEscrowClient::new(&env, &contract_id);
         client.initialize(&cm, &token);
 
-        // Simulate a completed deposit + first release by setting state directly
+        // Set `Released` directly, with a non-zero amount. (A real release
+        // also zeroes the amount; the `Released` check fires first either way.)
         env.as_contract(&contract_id, || {
             env.storage().instance().set(&DataKey::Auditor, &auditor);
             env.storage()
@@ -176,7 +183,9 @@ mod tests {
         let client = FeeEscrowClient::new(&env, &contract_id);
         client.initialize(&cm, &token);
 
-        // Set auditor but no amount — simulates calling release before deposit
+        // Set auditor but leave the amount at 0 — the state a zero-amount
+        // deposit leaves. Before any deposit at all `Auditor` is unset, and
+        // release fails on that read instead of reaching `no_deposit`.
         env.as_contract(&contract_id, || {
             env.storage().instance().set(&DataKey::Auditor, &auditor);
         });

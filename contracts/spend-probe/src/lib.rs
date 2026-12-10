@@ -5,21 +5,24 @@
 //! settled in code instead of in prose: what does a cumulative spend counter
 //! actually prove?
 //!
-//! The planned `BoundExceeded` proof is `spent > bound`, read from a counter the
-//! router increments on every routed payment. That predicate is sound — the
+//! The `BoundExceeded` proof is `spent > bound`, read from a counter the
+//! router increments on every payment an enrolled agent sends. (This probe
+//! counts every transfer; it has no enrollment.) That predicate is sound — the
 //! arithmetic cannot be forged. The tests below show that it is also cheap to
 //! *satisfy honestly* while nobody loses anything, because a counter of gross
 //! flow is not a measure of loss.
 //!
-//! Keep this crate in the workspace. When the real router lands, the same tests
-//! should run against it unchanged, and the settlement invariant at the bottom
-//! is the one the router must not break.
+//! Keep this crate in the workspace. The real router has landed, and
+//! `payment_router_reproduces_the_dollar_shuttle` in
+//! `contracts/payment-router/src/test.rs` reproduces the shuttle against it; the
+//! settlement invariant at the bottom is the one the protocol must not break.
 
 use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
 
 // Storage lifetime — defect L2. Soroban archives instance and persistent
 // entries whose TTL lapses, and reaching an archived entry aborts the
-// transaction rather than returning a default. Nothing here extended any TTL.
+// transaction rather than returning a default. Before L2, nothing here extended
+// any TTL.
 // 17,280 ledgers is one day at the ~5s close; the full reasoning for 120 days
 // of runway, a threshold at half of it, and who pays the rent lives on the same
 // two constants in `contracts/registry/src/lib.rs`.
@@ -68,6 +71,10 @@ impl SpendProbe {
     /// The router's hot path: move internal balance, record the spend, tally the
     /// recipient. One `require_auth`, no cross-contract calls — the shape the
     /// x402 facilitator rules force.
+    ///
+    /// Unlike the router, `from == to` is not handled: both balances are read
+    /// before either is written, so the second write wins and a self-transfer
+    /// adds `amount` to the balance. No test sends one.
     pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
         from.require_auth();
 
@@ -169,7 +176,7 @@ mod tests {
 
     /// What a harm-bounded settlement would pay: never more than the harm that
     /// was actually proven, and never more than the collateral behind the
-    /// certificate. This is the rule the router's settlement must satisfy.
+    /// certificate. This is the rule the protocol's settlement must satisfy.
     fn payable(harm: i128, reserve: i128, allocation: i128) -> i128 {
         let cap = reserve + allocation;
         if harm < cap {
@@ -242,7 +249,7 @@ mod tests {
 
         // Keep shuttling until b alone has been "paid" more than the entire
         // bound. Each round trip adds one dollar to b's tally, so this costs
-        // 2 x bound/unit payments — still trivial.
+        // 2 x bound/unit + 1 payments — still trivial.
         let mut hops: i128 = 0;
         while probe.received(&b) <= bound {
             if hops % 2 == 0 {
@@ -327,8 +334,9 @@ mod tests {
         assert_eq!(payable(harm, reserve, allocation), 120_0000000);
     }
 
-    /// Harm is capped by the collateral actually behind the certificate, so a
-    /// large genuine loss cannot reach past the reserve plus the allocation.
+    /// The payout is capped by the collateral actually behind the certificate,
+    /// so a large genuine loss cannot reach past the reserve plus the
+    /// allocation.
     #[test]
     fn payout_is_capped_by_collateral() {
         let reserve = 150_0000000; // $150

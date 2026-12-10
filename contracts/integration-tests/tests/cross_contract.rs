@@ -3,7 +3,7 @@
 //! `docs/PROJECT.md` used to claim that "the full cross-contract slash +
 //! compensate path uses live `invoke_contract` calls ... so it is exercised in
 //! Layer 2 against real deployed contracts — not in unit tests." That is not
-//! true: `soroban_sdk::testutils` can register all five contracts plus a
+//! true: `soroban_sdk::testutils` can register every contract plus a
 //! Stellar Asset Contract in one `Env` and drive the whole flow with no
 //! network, no credentials and no deployed addresses. This file does that.
 //!
@@ -36,8 +36,9 @@ use reserve_vault::{ReserveVault, ReserveVaultClient};
 const MIN_AUDITOR_STAKE: i128 = 500_0000000;
 /// Minimum bond a challenger must post: $100.
 const MIN_CHALLENGE_STAKE: i128 = 100_0000000;
-/// Starting USDC balance minted to every actor: $10,000. Kept deliberately
-/// small — every host operation lands in `test_snapshots/`.
+/// Starting USDC balance minted to each funded actor — both operators, the
+/// auditor and both challengers; everyone else starts at zero: $10,000. Kept
+/// deliberately small — every host operation lands in `test_snapshots/`.
 const FUNDING: i128 = 10_000_0000000;
 /// The challenge window the Registry publishes: 7 days. The reserve and the
 /// auditor's allocation both stay locked until `expires_at + CHALLENGE_WINDOW`.
@@ -105,8 +106,10 @@ impl BoundWorld {
     /// Register every contract, wire them together, and fund the actors.
     ///
     /// The vault holds no unlock timestamp of its own: each certificate's
-    /// reserve unlocks at that certificate's own `expires_at`, read from the
-    /// Registry when the reserve is funded.
+    /// reserve unlocks at that certificate's own settlement deadline
+    /// (`expires_at + CHALLENGE_WINDOW`, or later while a backed claim's window
+    /// freezes the certificate), read from the Registry when the reserve is
+    /// funded and again at release.
     fn new() -> Self {
         let env = Env::default();
         env.mock_all_auths();
@@ -310,13 +313,11 @@ impl BoundWorld {
     ///
     /// DESIGN-V2 §4. `attest` now refuses a certificate whose reserve is not
     /// funded, so a scenario that needs an underfunded *attested* certificate
-    /// can no longer simply skip the deposit — it has to reach that state the
-    /// way the real world does: fund honestly, get attested, then pull the
-    /// money back out. Attestation-time fraud is exactly what §4 closed;
-    /// post-attestation drawdown is exactly what it did **not**, and is what
-    /// `InsufficientReserve` exists to catch. Every shortfall scenario below
-    /// therefore now models the case that is still live rather than the one
-    /// that is not.
+    /// can no longer simply skip the deposit — it has to fund honestly, get
+    /// attested, then pull the money back out. Attestation-time fraud is
+    /// exactly what §4 closed; post-attestation drawdown is what §4 itself did
+    /// **not** close — but the vault's lock does, as the paragraphs below
+    /// explain, so this drawdown is not a route the live contracts offer.
     ///
     /// The drawdown goes through `pay_from_reserve`, which is
     /// ChallengeManager-only on the live network and is reachable here only
@@ -401,8 +402,10 @@ impl BoundWorld {
         self.premium().claim(&cert_id)
     }
 
-    /// Every account that can hold money in these scenarios. Used by the
-    /// conservation checks, which now have to include the premium vault.
+    /// Every account the conservation checks count, the premium vault
+    /// included. The router, the fee escrow, the agents, the arbiter and the
+    /// token admin are deliberately left out, so a scenario that routes money,
+    /// escrows a fee or mints to an agent cannot use this sum.
     fn total_in_the_system(&self) -> i128 {
         self.balance(&self.operator)
             + self.balance(&self.operator2)
@@ -456,9 +459,11 @@ impl BoundWorld {
     /// close instant, which is where the extra 72 hours in most of these tests
     /// comes from.
     ///
-    /// A claim that was **false at filing** never opened a window — it was
-    /// rejected on the spot inside `challenge()` — so there is nothing to close
-    /// and this returns without doing anything.
+    /// A claim that was **false at filing** and found no window already open
+    /// never opened one — it was rejected on the spot inside `challenge()` — so
+    /// there is nothing to close and this returns without doing anything. (A
+    /// false claim filed into an open window joins it instead, and is rejected
+    /// only when the window closes.)
     fn resolve(&self, challenge_id: u64) {
         let cert_id = self.cm().get_challenge(&challenge_id).cert_id;
         self.settle_window(cert_id);
@@ -507,8 +512,9 @@ fn staked_and_attested() -> (BoundWorld, u64) {
     let cert_id = w.publish_cert(BOUND, RESERVE_CLAIM, EXPIRES_AT);
     // Funded, attested, and then emptied. DESIGN-V2 §4 means the reserve has to
     // be there at attestation, so the empty vault these scenarios rely on is
-    // now reached by the operator withdrawing it afterwards — see
-    // `withdraw_reserve`. The end state is what it always was: an attested
+    // now reached by draining it back to the operator afterwards — see
+    // `withdraw_reserve_to`, and its warning that the live contracts offer no
+    // such route. The end state is what it always was: an attested
     // certificate with nothing behind it.
     w.attest_with_reserve(cert_id, RESERVE_CLAIM, 0);
     (w, cert_id)
@@ -519,7 +525,8 @@ fn staked_and_attested() -> (BoundWorld, u64) {
 // ---------------------------------------------------------------------------
 
 /// Auditor stakes, operator publishes and funds the reserve, auditor attests,
-/// `verify` reports the certificate valid — across all five contracts at once.
+/// `verify` reports the certificate valid — across the staking, registry and
+/// vault contracts at once.
 #[test]
 fn happy_path_publishes_funds_attests_and_verifies() {
     let w = BoundWorld::new();
@@ -579,8 +586,8 @@ fn happy_path_publishes_funds_attests_and_verifies() {
     assert!(w.staking().try_release_allocation(&cert_id).is_err());
 }
 
-/// Once the certificate has expired the bond unwinds cleanly: the auditor can
-/// pull their stake back and the operator can reclaim the reserve. Nobody is
+/// Once the settlement deadline has passed the bond unwinds cleanly: the
+/// auditor can pull their stake back and the operator can reclaim the reserve. Nobody is
 /// out of pocket when nothing went wrong.
 #[test]
 fn clean_expiry_returns_stake_and_reserve() {
@@ -713,7 +720,7 @@ fn insufficient_reserve_slash_goes_to_the_treasury_and_never_to_victim_or_challe
 /// auditor's allocation.
 ///
 /// Claim $1,000, deposit $400, allocation $600 → harm $600.
-///   victim = min(600, 400) = $400   <- reserve, exhausted
+///   draw   = min(600, 400) = $400   <- reserve, exhausted; treasury (R2)
 ///   fee    = min(60, 0)    = $0     <- nothing left in the reserve
 ///   slash  = 600 - 400     = $200   <- treasury, capped by the $600 allocation
 ///   remainder $400 returns to the auditor's free stake
@@ -782,8 +789,8 @@ fn insufficient_reserve_fraud_draws_the_reserve_first_then_the_allocation() {
 /// **An operator manufactures a true proof against itself and extracts nothing.**
 ///
 /// The operator under-funds its own certificate on purpose, then files the
-/// challenge itself and names a second address it controls as the victim. Every
-/// step is legitimate: the proof is real, the challenge is real, the settlement
+/// challenge from a second address it controls, naming that same address as
+/// the victim. Every step is legitimate: the proof is real, the challenge is real, the settlement
 /// is real. The question this test answers is not "can the proof be forged" —
 /// it cannot — but "does manufacturing a true proof pay?"
 ///
@@ -817,7 +824,7 @@ fn self_dealing_operator_extracts_nothing_from_a_manufactured_proof() {
     assert_eq!(auditor_stake_before, AUDITOR_STAKE);
     assert_eq!(treasury_before, 0);
 
-    // The operator's own address files the challenge, naming its own sink as
+    // The operator's second address files the challenge, naming itself as
     // the harmed counterparty. Victim naming is exactly as permissive as it
     // always was — the waterfall, not the predicate, is what neutralises it.
     let bond = MIN_CHALLENGE_STAKE;
@@ -863,7 +870,8 @@ fn self_dealing_operator_extracts_nothing_from_a_manufactured_proof() {
     // auditor's stake: the slash is zero, because the reserve covered the harm.
     assert_eq!(w.balance(&w.treasury), treasury_before + harm);
 
-    // Nobody outside the colluding pair gained or lost anything.
+    // Apart from the treasury's $100 above, nobody outside the colluding pair
+    // gained or lost anything.
     assert_eq!(w.balance(&w.victim), 0);
     assert_eq!(w.balance(&w.challenger), FUNDING);
     assert_eq!(w.balance(&w.auditor), FUNDING - AUDITOR_STAKE);
@@ -923,8 +931,8 @@ fn slash_is_capped_by_the_certificates_allocation() {
     let big_stake = 9_000_0000000i128;
     w.staking().stake(&w.auditor, &big_stake);
 
-    // A $5,000 claim with nothing deposited: harm is $5,000, far above the
-    // allocation.
+    // A $5,000 claim with nothing left in the reserve: harm is $5,000, far
+    // above the allocation.
     let claim = 5_000_0000000i128;
     let cert_id = w.publish_cert(BOUND, claim, EXPIRES_AT);
     w.attest_with_reserve_and(cert_id, claim, 0, ALLOCATION);
@@ -943,8 +951,9 @@ fn slash_is_capped_by_the_certificates_allocation() {
     assert!(w.staking().is_registered(&w.auditor));
 }
 
-/// **Capped by harm.** A $10 shortfall against a $5,000 allocation costs the
-/// auditor $10 — and the $4,990 remainder returns to free stake.
+/// **Capped by harm.** A $10 shortfall against a $5,000 allocation can cost the
+/// auditor at most $10 — and here the operator's reserve covers that $10, so
+/// the slash is $0 and the whole allocation returns to free stake.
 ///
 /// This is the line that stops a manufactured trivial breach from costing an
 /// auditor their whole bond.
@@ -991,7 +1000,7 @@ fn slash_is_capped_by_harm_even_with_no_reserve_to_draw_on() {
     let big_allocation = 5_000_0000000i128;
     w.staking().stake(&w.auditor, &big_stake);
 
-    // A certificate claiming only $10 of reserve, and funded with nothing.
+    // A certificate claiming only $10 of reserve, with nothing left behind it.
     let tiny_claim = 10_0000000i128;
     let cert_id = w.publish_cert(BOUND, tiny_claim, EXPIRES_AT);
     w.attest_with_reserve_and(cert_id, tiny_claim, 0, big_allocation);
@@ -1064,8 +1073,8 @@ fn slashing_one_certificate_leaves_the_other_certificates_allocation_untouched()
 
 /// A proof that is true but that nobody can evidence harm for.
 ///
-/// The arbiter path is the live example: it carries a verdict, not a quantity,
-/// so `raw_harm` is zero for every proof type it rules on. The certificate is
+/// The arbiter path is the live example: the arbiter states the harm, and here
+/// states zero, so the window settles with no harm to divide. The certificate is
 /// invalidated, the challenger is paid the flat bounty, and the operator's
 /// reserve is not touched at all — no payout is invented from a number nobody
 /// proved.
@@ -1180,8 +1189,8 @@ fn insufficient_reserve_no_fraud_forfeits_the_challengers_bond() {
     assert_eq!(w.balance(&w.vault), RESERVE_CLAIM);
     assert_eq!(w.balance(&w.victim), 0);
 
-    // The bond stays locked in the ChallengeManager: it is never refunded and,
-    // in the current contracts, there is no path that ever pays it out again.
+    // The bond stays in the ChallengeManager: it is never refunded, and the
+    // only path that ever pays it out again is the hygiene bounty pool.
     assert_eq!(w.balance(&w.challenger), FUNDING - bond);
     assert_eq!(w.balance(&w.challenge_manager), bond);
 
@@ -1345,8 +1354,8 @@ fn privileged_entry_points_reject_unauthorized_callers() {
     // Only the ChallengeManager may retire an allocation early.
     assert!(w.staking().try_retire_allocation(&cert_id).is_err());
     // Only the ChallengeManager may pay out of a certificate's reserve — and
-    // there is no entry point at all that pays the auditor's stake to a
-    // caller-named address.
+    // the one entry point that pays the auditor's stake to a caller-named
+    // address, `slash_allocation` above, is ChallengeManager-only too.
     assert!(w
         .vault()
         .try_pay_from_reserve(&cert_id, &w.challenger, &RESERVE_CLAIM)
@@ -1387,7 +1396,8 @@ fn privileged_entry_points_reject_unauthorized_callers() {
 
 /// Signing as the *wrong* address is not enough: `attest` needs the auditor's
 /// own signature, and an attacker authorizing the same invocation does not
-/// satisfy it.
+/// satisfy it. (The reserve is not funded here, so the call would also fail
+/// on §4's funding check; the auth check simply runs first.)
 #[test]
 fn attest_rejects_a_signature_from_the_wrong_address() {
     let w = BoundWorld::new();
@@ -1417,7 +1427,9 @@ fn attest_rejects_a_signature_from_the_wrong_address() {
 }
 
 /// An auditor below the minimum stake cannot attest at all — the Registry
-/// reads `is_registered` from AuditorStaking cross-contract to decide.
+/// reads `is_registered` from AuditorStaking cross-contract to decide. (Only
+/// `is_registered` is asserted directly: the reserve is unfunded and $600
+/// exceeds the free stake, so `attest` would be refused on those grounds too.)
 #[test]
 fn under_staked_auditor_cannot_attest() {
     let w = BoundWorld::new();
@@ -1434,25 +1446,33 @@ fn under_staked_auditor_cannot_attest() {
 }
 
 // ---------------------------------------------------------------------------
-// Known defects — these tests document CURRENT behaviour, scheduled for v2.
+// Known defects — these tests document CURRENT behaviour, scheduled for v2
+// (the first is a former defect, kept under its old name).
 // ---------------------------------------------------------------------------
 
-/// KNOWN DEFECT (v2): `Registry::publish` authenticates only the operator and
-/// unconditionally overwrites `AgentCert(agent)`. Any address can therefore
-/// publish a certificate "for" an agent that never consented, and the newest
-/// publisher wins the `verify(agent)` lookup — including an unattested
-/// certificate that silently replaces a live, attested one.
+/// FORMERLY A KNOWN DEFECT (L1), since fixed in the contract: `Registry::publish`
+/// used to authenticate only the operator, so any address could publish a
+/// certificate "for" an agent that never consented, and the newest publisher
+/// won the `verify(agent)` lookup — including an unattested certificate that
+/// silently replaced a live, attested one.
 ///
-/// This test asserts the broken behaviour on purpose. v2 must require the
-/// agent's authorization and refuse to overwrite a live mapping.
+/// `publish` now also calls `agent.require_auth()`, and refuses to overwrite a
+/// mapping whose certificate the ChallengeManager has frozen (a proven claim
+/// in an open window; an unproven one does not block it). This test still
+/// passes only because the
+/// harness runs under `mock_all_auths`, which satisfies the agent's signature
+/// too — so what it actually asserts is that a second, fully-signed
+/// publication for the same agent re-points the mapping (which is how renewal
+/// works), not that a stranger can do it without consent.
 #[test]
 fn defect_publish_overwrites_agent_mapping_without_agent_consent() {
     let (w, first_id) = staked_and_attested();
     assert!(w.registry().verify(&w.agent).valid);
     assert_eq!(w.registry().get_cert_id(&w.agent), first_id);
 
-    // A stranger publishes a certificate naming the same agent. The agent never
-    // signs anything; only `attacker.require_auth()` is checked.
+    // A stranger publishes a certificate naming the same agent. The contract
+    // checks both `attacker.require_auth()` and `agent.require_auth()`; the
+    // agent's is satisfied here only by the harness's blanket auth mocking.
     let attacker = Address::generate(&w.env);
     let second_id = w.registry().publish(
         &attacker,
@@ -1482,7 +1502,9 @@ fn defect_publish_overwrites_agent_mapping_without_agent_consent() {
 
 /// KNOWN DEFECT (v2): `initialize()` on every contract has no `require_auth`.
 /// Whoever submits the first transaction after deployment owns the wiring.
-/// Deployment is only safe today because deploy+initialize are bundled.
+/// Deployment is not bundled either: `scripts/deploy-all.ts` deploys every
+/// contract first and initializes them in a separate, later phase, so only
+/// timing protects the wiring in between.
 ///
 /// v2 must take an admin address and `require_auth` it.
 #[test]
@@ -1590,8 +1612,9 @@ fn unrelated_deposit_does_not_rescue_an_unfunded_certificate() {
     assert_eq!(w.staking().get_stake(&w.auditor), 0);
     assert_eq!(w.balance(&w.staking), 0);
     assert_eq!(w.balance(&w.treasury), ALLOCATION);
-    // The named victim received nothing: this operator posted no reserve to
-    // compensate anyone with, and the auditor's money is not theirs to receive.
+    // The named victim received nothing: a predicate proof pays no victim (R2),
+    // the reserve is empty anyway, and the auditor's money is not theirs to
+    // receive.
     assert_eq!(w.balance(&w.victim), victim_before);
     assert_eq!(w.balance(&w.challenger), FUNDING);
     assert_eq!(
@@ -1786,7 +1809,7 @@ fn funding_one_certificate_does_not_back_another_in_the_same_vault() {
     assert_eq!(w.balance(&w.vault), a_funding + b_funding);
     assert_eq!(w.balance(&w.operator2), FUNDING - b_funding);
 
-    // Each certificate's reserve unlocks at its own certificate's expiry.
+    // Each certificate's reserve is locked, on its own certificate's schedule.
     assert!(w.vault().is_locked(&cert_a));
     assert!(w.vault().is_locked(&cert_b));
     // ...and that unlock is the settlement deadline, not the expiry.
@@ -1794,7 +1817,7 @@ fn funding_one_certificate_does_not_back_another_in_the_same_vault() {
 }
 
 /// Settlement isolation: proving fraud against certificate A drains A's reserve
-/// to the victim and leaves B's reserve byte-identical.
+/// to the treasury and leaves B's reserve byte-identical.
 #[test]
 fn fraud_settlement_against_one_certificate_leaves_the_others_reserve_untouched() {
     let w = BoundWorld::new();
@@ -1830,7 +1853,8 @@ fn fraud_settlement_against_one_certificate_leaves_the_others_reserve_untouched(
     assert_eq!(w.balance(&w.vault), RESERVE_CLAIM);
     assert_eq!(w.balance(&w.operator2), FUNDING - RESERVE_CLAIM);
 
-    // B is still live and still verifiable.
+    // B is untouched: it was never attested here, and it is still Pending
+    // rather than Invalid.
     assert_eq!(
         w.registry().get_certificate(&cert_b).status,
         CertStatus::Pending
@@ -1928,12 +1952,12 @@ fn an_arbitrary_operator_can_fund_only_their_own_certificate() {
 }
 
 // ---------------------------------------------------------------------------
-// Flows that cannot be driven offline
+// The arbiter path
 // ---------------------------------------------------------------------------
 
 /// The arbiter path drives the **same waterfall** as the trustless one. The
-/// only difference is where `harm` comes from: `resolve` computes it from chain
-/// state, the arbiter states it.
+/// only difference is where `harm` comes from: the predicate computes it from
+/// chain state at filing, inside `challenge()`; the arbiter states it.
 ///
 /// That is not a new trust assumption. For these proof types the arbiter
 /// already decides whether fraud occurred at all, so letting them also name the
@@ -2021,7 +2045,7 @@ fn arbiter_resolves_subjective_proof_types_both_ways() {
 ///
 /// The arbiter names a harm far larger than everything backing the certificate.
 /// `payable = min(harm, reserve + allocation)` still binds: the victim gets the
-/// whole reserve, the treasury gets the whole allocation, and the $98,900 of
+/// whole reserve, the treasury gets the whole allocation, and the $99,000 of
 /// "harm" beyond that is simply not paid — not borrowed from another
 /// certificate, not taken from the auditor's unallocated stake, not minted.
 #[test]
@@ -2376,8 +2400,10 @@ fn router_float_cap_accepts_at_the_cap_and_refuses_beyond_it() {
     assert_eq!(w.balance(&w.agent), agent_usdc);
     assert_eq!(w.balance(&w.router), FLOAT_CAP);
 
-    // Whatever a thief does with the key, they cannot reach past the cap: the
-    // most the router will ever hold for this certificate is $50.
+    // Whatever a thief does with the key, they cannot deposit past the cap.
+    // The cap binds `deposit` only: a transfer *into* the enrolled agent raises
+    // the float with no cap check, so it is not a ceiling on what the router
+    // can hold for this certificate.
     assert_eq!(w.router().float_cap(&cert_id), FLOAT_CAP);
 }
 
@@ -2530,9 +2556,10 @@ fn router_records_post_expiry_payments_without_judging_them() {
     let pe = w.router().post_expiry_spent(&cert_id);
     assert_eq!(pe.total, 4_0000000);
     assert_eq!(pe.count, 2);
-    // The grace window is measured from the first late payment...
+    // The first late payment's time is recorded...
     assert_eq!(pe.first_at, EXPIRES_AT + 1);
-    // ...and the de-minimis floor is applied to the largest one.
+    // ...and so is the largest one, which is what the ChallengeManager applies
+    // both the grace window (measured from expiry) and the de-minimis floor to.
     assert_eq!(pe.max_payment, 3_0000000);
     assert_eq!(pe.max_payment_at, EXPIRES_AT + 100_000);
 
@@ -2547,16 +2574,19 @@ fn router_records_post_expiry_payments_without_judging_them() {
 // ---------------------------------------------------------------------------
 // 10. Trustless predicates: BoundExceeded and ExpiredCertificate
 //
-// Both are proven from router state alone, and both settle in HYGIENE MODE:
-// the certificate is invalidated, the challenger is paid the flat bounty out of
-// forfeited bonds, the operator's reserve is not touched, and THE AUDITOR IS
-// NOT SLASHED.
+// Both are proven from router state (plus, for ExpiredCertificate, the
+// Registry's status and agent mapping), and on their own both settle in
+// HYGIENE MODE: the certificate is invalidated, the challenger is paid the
+// flat bounty out of forfeited bonds, the operator's reserve is not touched,
+// and THE AUDITOR IS NOT SLASHED. Only an arbiter-stated harm changes that —
+// see `the_arbiter_still_slashes_the_same_breach_when_it_states_harm`.
 //
 // That last clause is the security property these tests exist to pin down, not
 // a missing feature. Both predicates are manufacturable at will by the
 // operator — the shuttle test below does exactly that — so a slash on the
 // counter alone would let any operator destroy their auditor's allocation for
-// the price of gas. See the comment on `ChallengeManager::resolve`.
+// the price of gas. See `settle_window` and `settle_hygiene` in the
+// ChallengeManager.
 // ---------------------------------------------------------------------------
 
 /// The grace window the ChallengeManager applies to post-expiry payments: 24h.
@@ -2617,8 +2647,8 @@ fn assert_auditor_untouched(w: &BoundWorld) {
 
 // --- BoundExceeded ---------------------------------------------------------
 
-/// `spent > bound` is proven by `resolve` from the router's counter alone — no
-/// arbiter — and settles as hygiene.
+/// `spent > bound` is proven at filing, inside `challenge()`, from the router's
+/// counter alone — no arbiter — and settles as hygiene.
 #[test]
 fn bound_exceeded_is_provable_from_router_state_and_settles_as_hygiene() {
     let (w, cert_id) = predicate_world(SMALL_BOUND);
@@ -2815,8 +2845,8 @@ fn expired_certificate_upholds_when_all_three_conditions_hold() {
 fn expired_certificate_is_rejected_inside_the_grace_window() {
     let (w, cert_id) = predicate_world(SMALL_BOUND);
 
-    // Late, well above the floor, but comfortably inside 24 hours — and the
-    // boundary itself is inside: the predicate wants strictly after.
+    // Late and well above the floor, but exactly 24 hours after expiry — and
+    // the boundary itself is inside: the predicate wants strictly after.
     w.set_time(EXPIRES_AT + GRACE_WINDOW);
     w.router().transfer(&w.agent, &w.victim, &5_0000000);
     assert_eq!(w.router().post_expiry_spent(&cert_id).count, 1);
@@ -3028,7 +3058,9 @@ fn fake_signature_still_needs_the_arbiter() {
 
 /// The router is named once, by the arbiter, and can never be re-pointed. A
 /// lying router could invalidate any certificate it liked, so the race that an
-/// unauthenticated setter would create is closed the same way the treasury's is.
+/// unauthenticated setter would create is closed by requiring the arbiter's
+/// signature — unlike the treasury, which is named in the unauthenticated
+/// `initialize` — and, like the treasury, it can never be re-pointed.
 #[test]
 fn the_router_is_set_once_and_only_by_the_arbiter() {
     let (w, _) = predicate_world(SMALL_BOUND);
@@ -3059,7 +3091,7 @@ fn the_router_is_set_once_and_only_by_the_arbiter() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. The premium economy — PremiumVault and step 4 of the waterfall
+// 11. The premium economy — PremiumVault and step 4 of the waterfall
 // ---------------------------------------------------------------------------
 //
 // The operator buys coverage priced on `bound × duration`; it accrues to the
@@ -3209,16 +3241,15 @@ fn claim_accrue_claim_pays_the_right_total_and_never_twice() {
 ///
 /// The auditor claims a quarter of their yield, then the certificate is proven
 /// under-funded and they are slashed. They keep the quarter. The accrued-but-
-/// unclaimed quarter goes to the victim as compensation — out of the operator's
-/// own premium, which is what keeps rule 1 intact — and the unaccrued half goes
-/// to the treasury.
+/// unclaimed quarter is forfeited too — and since R2 a predicate proof names no
+/// victim, so it goes to the treasury along with the unaccrued half.
 ///
 ///   claim $1,000, deposit $200 → proven harm $800
-///   victim   = min(payable, reserve)          = $200   <- operator's reserve
+///   draw     = min(payable, reserve)          = $200   -> treasury (R2)
 ///   fee      = 10% of harm, capped by what is left = $0
-///   slash    = min(harm - victim, allocation) = $600   -> treasury
-///   step 4   cap = harm - victim = $600, so the whole accrued-unclaimed
-///            $6.75 reaches the victim; the unaccrued $13.50 -> treasury
+///   slash    = min(harm - draw, allocation)   = $600   -> treasury
+///   step 4   cap = assessed harm - victim pool = $0, so the accrued-unclaimed
+///            $6.75 -> treasury; the unaccrued $13.50 -> treasury
 #[test]
 fn a_slashed_auditor_forfeits_unclaimed_premium_and_keeps_what_they_claimed() {
     let deposited = 200_0000000i128;
@@ -3253,9 +3284,9 @@ fn a_slashed_auditor_forfeits_unclaimed_premium_and_keeps_what_they_claimed() {
     assert_eq!(w.balance(&w.auditor), auditor_start + kept);
 
     // Step 4's split, exactly as specified — with R2's change of recipient.
-    // The accrued-but-unclaimed premium is still forfeited and still capped by
-    // the harm the reserve did not cover; it simply has no victim to go to on a
-    // predicate proof, so it follows the reserve draw into the treasury.
+    // The accrued-but-unclaimed premium is still forfeited. Its victim cap is
+    // the *arbiter-assessed* harm the reserve did not cover, which on a
+    // predicate proof is zero, so it follows the reserve draw into the treasury.
     assert_eq!(w.balance(&w.victim), 0);
     assert_eq!(
         w.balance(&w.treasury),
@@ -3284,11 +3315,13 @@ fn a_slashed_auditor_forfeits_unclaimed_premium_and_keeps_what_they_claimed() {
     assert_eq!(w.total_in_the_system(), FUNDING * 5);
 }
 
-/// The victim's share of a forfeited premium is capped by the harm the
-/// operator's own reserve did not already cover.
+/// The victim's share of a forfeited premium is capped by the arbiter-assessed
+/// harm the operator's own reserve did not already cover.
 ///
-/// Here the reserve covers the harm in full, so the cap is zero and **none** of
-/// the forfeited premium reaches the victim — all of it goes to the treasury.
+/// Here the proof is a predicate one with no assessed harm at all (and the
+/// reserve covers the $100 shortfall in full besides), so the cap is zero and
+/// **none** of the forfeited premium reaches the victim — all of it goes to
+/// the treasury. The case where the cap is positive is not exercised here.
 /// Without the cap a large premium could pay a victim more than the harm proven
 /// against the certificate, which the waterfall forbids.
 #[test]
@@ -3304,11 +3337,10 @@ fn forfeited_premium_never_pays_a_victim_more_than_the_proven_harm() {
     let challenge_id = w.challenge(cert_id, ProofType::InsufficientReserve, MIN_CHALLENGE_STAKE);
     w.resolve(challenge_id);
 
-    // The reserve covered the harm, so the step-1 draw equals `harm` and the
-    // step-4 cap is exactly zero. R2 sends the draw to the treasury rather than
-    // to a victim, which does not move the cap: the cap is
-    // `total_harm - victim_pool`, and `victim_pool` is the size of the draw,
-    // not of what any one address received.
+    // The reserve covered the harm, so the step-1 draw equals `harm`. R2 sends
+    // the draw to the treasury rather than to a victim. The cap is `arbitrated_harm - victim_pool`, and a predicate
+    // proof has no arbitrated harm, so the cap would be zero here even had the
+    // reserve fallen short.
     assert_eq!(w.balance(&w.victim), 0);
     assert_eq!(w.balance(&w.challenger), FUNDING + fee);
     // Nothing was slashed either — and the auditor still forfeits, because the
@@ -3948,7 +3980,9 @@ fn an_open_window_refuses_a_new_attestation() {
     w.set_time(1_000);
     w.stake_auditor(AUDITOR_STAKE);
     // Published, unfunded, and NOT yet attested: `InsufficientReserve` is true
-    // against it the moment it exists.
+    // against it the moment it exists. (Being unfunded, it would also fail
+    // §4's funding check; the freeze check runs first in `attest`, but this
+    // test does not separate the two.)
     let cert_id = w.publish_cert(BOUND, RESERVE_CLAIM, EXPIRES_AT);
     w.challenge(cert_id, ProofType::InsufficientReserve, MIN_CHALLENGE_STAKE);
     assert!(w.registry().is_frozen(&cert_id));
@@ -4145,22 +4179,23 @@ fn a_cured_resolution_leaves_the_auditors_stake_and_premium_alone() {
 }
 
 // ---------------------------------------------------------------------------
-// 13. DESIGN-V2 §10 — an arbiter rejection closes the window early
+// 14. DESIGN-V2 §10 — an arbiter rejection closes the window early
 //
 // The abuse: `FakeSignature` has no predicate, so it cannot be rejected at
-// filing the way a false `InsufficientReserve` claim is. It opens a window and
-// freezes the certificate for 72 hours — no attestation, no reserve
-// withdrawal, no allocation release — for the price of the minimum bond. An
-// arbiter ruling it false did nothing to shorten that.
+// filing the way a false `InsufficientReserve` claim is. It opens a window, and
+// before R3 it also froze the certificate for 72 hours — no attestation, no
+// reserve withdrawal, no allocation release — for the price of the minimum
+// bond. An arbiter ruling it false did nothing to shorten that. (R3 has since
+// removed the freeze from arbiter-gated claims; the window remains.)
 //
 // The fix: when the arbiter rejects a claim and NO OTHER LIVE CLAIM remains,
 // the window closes on the spot through the same settlement path a natural
-// close uses. The freeze lifts, the certificate survives, and the bond is
+// close uses. Any freeze lifts, the certificate survives, and the bond is
 // forfeited exactly as it would have been at `closes_at` — getting rejected
 // faster is not cheaper.
 // ---------------------------------------------------------------------------
 
-/// **The griefer's freeze is cut from 72 hours to one arbiter transaction.**
+/// **The griefer's window is cut from 72 hours to one arbiter transaction.**
 ///
 /// The bond is still forfeited, the certificate survives, and the auditor —
 /// who was never accused of anything — is untouched.
@@ -4185,7 +4220,7 @@ fn an_arbiter_rejection_closes_a_lone_claim_window_immediately() {
     w.cm().close_window_early(&id);
     assert_eq!(w.env.ledger().timestamp(), opened_at);
 
-    // The window is gone and the freeze with it.
+    // The window is gone, and no freeze was ever taken.
     assert!(w.cm().get_window(&cert_id).is_none());
     assert_eq!(w.cm().window_closes_at(&cert_id), 0);
     assert!(!w.registry().is_frozen(&cert_id));
@@ -4320,8 +4355,8 @@ fn a_non_arbiter_cannot_close_a_window_early() {
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
     w.cm().resolve_by_arbiter(&id, &false, &0i128);
 
-    // The operator has the most to gain from lifting their own freeze. Signing
-    // as themselves is not enough.
+    // The operator has the most to gain from ending the window on their own
+    // certificate. Signing as themselves is not enough.
     w.env.set_auths(&[]);
     w.env.mock_auths(&[MockAuth {
         address: &w.operator,
@@ -4416,14 +4451,12 @@ fn collateral_unwinds_normally_after_an_early_close() {
 }
 
 // ---------------------------------------------------------------------------
-// 14. Adversarial review (docs/SECURITY-REVIEW-V2.md)
+// 15. Adversarial review (docs/SECURITY-REVIEW-V2.md)
 //
 // The review shipped four proof-of-concept attacks that all PASSED, which is to
-// say the behaviour they described was real. R1 and R2 have since been fixed;
-// their tests are kept, under their original names, converted from "this attack
-// works" into "this attack no longer works". R3 and R4 are still open and their
-// tests still pin the behaviour down exactly as filed, so that a future change
-// which fixes one of them fails loudly here.
+// say the behaviour they described was real. All four — R1, R2, R3 and R4 —
+// have since been fixed; their tests are kept, under their original names,
+// converted from "this attack works" into "this attack no longer works".
 // ---------------------------------------------------------------------------
 
 /// **R1 — FIXED. A lawful reserve withdrawal no longer manufactures a free,
@@ -4441,11 +4474,11 @@ fn collateral_unwinds_normally_after_an_early_close() {
 /// and nobody profited: pure destruction of auditor capital, for gas.
 ///
 /// The fix is the deadline itself, which the Registry already documents as "the
-/// instant after which nothing can still be proven against this certificate".
+/// instant from which no new challenge can be filed against this certificate".
 /// A claim filed from that instant onwards is refused, whatever its proof type,
 /// because it is settling against collateral the protocol already promised
 /// away. This test now walks the same sequence and asserts it dies at the
-/// filing, leaving everybody whole.
+/// filing, leaving everybody whole. The name is the attack's: no slash happens.
 #[test]
 fn a_lawful_reserve_withdrawal_manufactures_a_free_total_slash_of_the_allocation() {
     let w = BoundWorld::new();
@@ -4468,7 +4501,7 @@ fn a_lawful_reserve_withdrawal_manufactures_a_free_total_slash_of_the_allocation
 
     // The arithmetic is still exactly as it was — claimed $1,000, held $0 — and
     // it no longer matters, because nothing may be filed against a certificate
-    // whose collateral has already been released.
+    // once its settlement deadline has passed — released collateral or not.
     assert_eq!(w.registry().get_cert_reserve(&cert_id), RESERVE_CLAIM);
     assert!(w
         .cm()
@@ -4525,9 +4558,10 @@ fn a_lawful_reserve_withdrawal_manufactures_a_free_total_slash_of_the_allocation
 /// The rail must not be a cliff that swallows live claims. `challenge` reads
 /// `get_cert_settlement_deadline`, which returns the LATER of
 /// `expires_at + CHALLENGE_WINDOW` and the freeze the ChallengeManager writes
-/// when a window opens — so while a window is open the deadline is its
+/// when a backed claim (proven at filing, or upheld by the arbiter) opens or
+/// joins a window — so while such a window is open the deadline is its
 /// `closes_at`, joining claims pass, and the collateral cannot unwind
-/// underneath it.
+/// underneath it. A window holding only unbacked claims sets no freeze.
 #[test]
 fn a_window_opened_before_the_deadline_still_admits_claims_and_settles() {
     let (w, cert_id) = window_world(900_0000000); // $100 short of its claim
@@ -4588,8 +4622,10 @@ fn a_window_opened_before_the_deadline_still_admits_claims_and_settles() {
 /// flows only from arbiter-assessed harm, the one mechanism that can name and
 /// size a victim.
 ///
-/// This test now files the same sybil swarm against an arbiter-assessed victim
-/// and asserts they take nothing from them, at any `n`.
+/// This test now files the same sybil swarm (`n = 3`) against an
+/// arbiter-assessed victim and asserts they take nothing from them; the victim
+/// pool is divided by assessed harm only, so `n` does not enter it. The name is
+/// the attack's: no dilution is asserted — the victim is paid in full.
 #[test]
 fn sybil_claims_dilute_an_honest_victim_and_every_sybil_bond_comes_back() {
     let w = BoundWorld::new();
@@ -4727,7 +4763,8 @@ fn a_predicate_proof_pays_no_victim_and_draws_the_reserve_to_the_treasury() {
 /// the freeze gone their refund costs the protocol nothing.
 ///
 /// This test walks the same two cycles and asserts the collateral was free the
-/// whole time.
+/// whole time. The name is the attack's: what is asserted is that the
+/// certificate is never frozen.
 #[test]
 fn an_ignored_fake_signature_claim_freezes_the_certificate_and_refunds_the_bond() {
     let (w, cert_id) = window_world(RESERVE_CLAIM);
@@ -4845,7 +4882,8 @@ fn a_backed_claim_re_arms_the_freeze_an_arbiter_gated_one_declined_to_take() {
 /// `BoundExceeded` and `ExpiredCertificate`.
 ///
 /// This test walks the same sequence and asserts the veto dies at the call,
-/// leaving the arithmetic to settle exactly as it would have.
+/// leaving the arithmetic to settle exactly as it would have. The name is the
+/// attack's: no veto succeeds and the bond is refunded, not burned.
 #[test]
 fn the_arbiter_can_veto_a_true_insufficient_reserve_proof_and_burn_the_bond() {
     // Claims a $1,000 reserve, holds nothing. Unambiguous, arithmetic fraud.
@@ -4883,8 +4921,9 @@ fn the_arbiter_can_veto_a_true_insufficient_reserve_proof_and_burn_the_bond() {
     );
 
     // The fraud is dead, the auditor is slashed, and the honest challenger did
-    // not pay for being right. R2: a predicate proof pays no victim, so the
-    // whole slash goes to the treasury — the arbiter cannot withhold that either.
+    // not pay for being right. The slash goes to the treasury, as every slash
+    // does, and R2 means the predicate proof pays no victim — the arbiter
+    // cannot withhold the slash either.
     assert_eq!(w.allocation_of(cert_id), 0);
     assert_eq!(w.balance(&w.treasury), ALLOCATION);
     assert_eq!(w.balance(&w.victim), 0);

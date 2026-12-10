@@ -11,7 +11,7 @@ use soroban_sdk::{
 ///
 /// A flat 365 days. Not 365.25, not a calendar: the premium is a price, not an
 /// interest payment, and a constant a reader can verify by hand is worth more
-/// here than four extra hours of accuracy a year.
+/// here than six extra hours of accuracy a year.
 pub const SECONDS_PER_YEAR: u64 = 31_536_000;
 
 /// Basis-point denominator.
@@ -37,10 +37,12 @@ pub struct Coverage {
     pub premium: i128,
     /// The protocol's share, already transferred to the treasury at payment
     /// time. Recorded so `premium == protocol_fee + yield_pot` is auditable
-    /// from storage alone.
+    /// from storage alone while the coverage is open — closing rewrites
+    /// `yield_pot`, after which the identity no longer holds.
     pub protocol_fee: i128,
-    /// `premium - protocol_fee`: the most the auditor can ever receive from
-    /// this certificate.
+    /// `premium - protocol_fee` at payment: the most the auditor can ever
+    /// receive from this certificate. Cut down when the coverage is closed —
+    /// see `closed`.
     pub yield_pot: i128,
     /// How much of `yield_pot` the auditor has already withdrawn. Theirs
     /// permanently — see `forfeit`.
@@ -74,7 +76,8 @@ pub enum DataKey {
     Registry,
     ChallengeManager,
     Token,
-    /// Where the protocol fee share and every forfeited stroop go. Named once
+    /// Where the protocol fee share, every forfeited stroop not paid to the
+    /// victim, and a hygiene kill's unaccrued remainder go. Named once
     /// at `initialize`, with no admin and no setter — the same rule the
     /// ChallengeManager's treasury follows, and for the same reason: a mutable
     /// destination for forfeited money is a prize somebody can aim.
@@ -149,12 +152,12 @@ impl PremiumVault {
     ///
     /// Concretely, a $1,500 bound at 200 bps for 90 days is
     /// `15_000_000_000 * 200 * 7_776_000 / (10_000 * 31_536_000)`
-    /// `= 73_972_602` stroops (exactly $7.3972602 before truncation of the
-    /// trailing `.7397…`).
+    /// `= 73_972_602` stroops ($7.3972602, after truncation of the trailing
+    /// `.7397…` of a stroop).
     ///
     /// **Overflow.** `overflow-checks = true` is on for release, but this uses
     /// explicit `checked_mul` so a hostile `bound` or `duration` produces a
-    /// named contract error rather than relying on a profile setting that a
+    /// named panic (`premium_overflow`) rather than relying on a profile setting that a
     /// future `Cargo.toml` edit could switch off.
     pub fn quote(env: Env, bound: i128, duration_seconds: u64) -> i128 {
         let rate_bps: i128 = env.storage().instance().get(&DataKey::RateBps).unwrap();
@@ -258,17 +261,20 @@ impl PremiumVault {
         // The coverage record has to stay reachable for the whole period it
         // covers plus settlement: an archived `Coverage` would abort `claim`,
         // `forfeit` and `terminate` alike, and step 4 of the waterfall with
-        // them.
+        // them. This bump buys `TTL_EXTEND_TO` (120 days) from now; a longer
+        // coverage stays reachable only if a later `claim`, `forfeit` or
+        // `terminate` bumps it again (or the entry is restored).
         Self::bump_instance(&env);
         Self::bump(&env, &DataKey::Coverage(cert_id));
     }
 
     /// Total yield accrued to this certificate's auditor so far, capped at
-    /// `yield_pot` and never falling.
+    /// `yield_pot` and never falling while the coverage is open.
     ///
     /// Straight-line: `yield_pot * elapsed / duration`. Before `start` it is
     /// zero; at or past `start + duration` it is the whole pot; after the
-    /// coverage is closed it is frozen at the closing instant. There is no path
+    /// coverage is closed it is frozen — at the accrued figure for a
+    /// `terminate`, at the claimed total for a `forfeit`. There is no path
     /// by which this exceeds `yield_pot`, including arbitrarily far past expiry.
     pub fn accrued(env: Env, cert_id: u64) -> i128 {
         match Self::coverage_of(&env, cert_id) {
@@ -341,8 +347,10 @@ impl PremiumVault {
 
     // ----- settlement, called only by the ChallengeManager ----------------
 
-    /// **Step 4 of the settlement waterfall.** The auditor was slashed for this
-    /// certificate, so they forfeit **unclaimed** yield on it.
+    /// **Step 4 of the settlement waterfall.** The certificate was proven
+    /// harmful, so the auditor forfeits **unclaimed** yield on it. The
+    /// ChallengeManager calls this on every fraud settlement, whether or not
+    /// step 3 actually drew on the auditor's allocation.
     ///
     /// The split, and the reason for each half:
     ///
@@ -402,7 +410,7 @@ impl PremiumVault {
         let to_treasury = accrued_unclaimed - to_victim + unaccrued;
 
         // The auditor forfeits by having claimed everything they will ever
-        // claim: `claimed` is left where it is and the pot is zeroed, so
+        // claim: `claimed` is left where it is and the pot is cut down to it, so
         // `claimable` is 0 from here forward whatever the clock does.
         c.yield_pot = c.claimed;
         c.closed = true;
@@ -540,7 +548,8 @@ impl PremiumVault {
             / (BPS_DENOM * SECONDS_PER_YEAR as i128)
     }
 
-    /// Total accrued to the auditor, capped at `yield_pot` and monotone.
+    /// Total accrued to the auditor, capped at `yield_pot` and monotone while
+    /// the coverage is open.
     ///
     /// **Closing freezes it.** `forfeit` and `terminate` both rewrite
     /// `yield_pot` to the exact figure that is frozen in place — the claimed

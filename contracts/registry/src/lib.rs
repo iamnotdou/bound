@@ -35,8 +35,10 @@ pub const CHALLENGE_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
 //   protected, not picked round: a certificate's own `expires_at` plus
 //   `CHALLENGE_WINDOW_SECONDS` (7 days) is the full period during which its
 //   entries must stay reachable, and 120 days covers a quarter-long
-//   certificate and its window with room to spare. Every entry a certificate
-//   creates therefore outlives the certificate.
+//   certificate and its window with room to spare. The 120 days run from the
+//   last write that bumped the entry, not from expiry, and `publish` sets no
+//   ceiling on `expires_at`: a certificate longer than ~113 days (120 less the
+//   7-day window) outlives its own entries unless a later write bumps them.
 //
 //   TTL_THRESHOLD = 60 days, i.e. half the runway. `extend_ttl` is a no-op
 //   when the remaining TTL is already above the threshold, so a threshold at
@@ -53,7 +55,12 @@ pub const CHALLENGE_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
 // paying for that call. The protocol never pays, and no read-only path is
 // turned into a state change — which is the deliberate residual: a certificate
 // that nobody transacts against at all for 120 days still archives. Publishing,
-// attesting, depositing, paying a premium or filing a challenge all reset it.
+// attesting and invalidation reset the certificate, the agent mapping and the
+// instance; a `set_claim_freeze` call (a proven claim, an arbiter's ruling, or
+// settlement lifting the freeze) resets the certificate, its freeze entry and
+// the instance, but not the agent mapping. Depositing or paying a premium
+// resets only that vault's entries. Settlement can be triggered by anyone via
+// `ChallengeManager::close_window`, so its caller is a payer too.
 const LEDGERS_PER_DAY: u32 = 17_280;
 pub const TTL_THRESHOLD: u32 = 60 * LEDGERS_PER_DAY;
 pub const TTL_EXTEND_TO: u32 = 120 * LEDGERS_PER_DAY;
@@ -102,7 +109,8 @@ pub enum DataKey {
     Certificate(u64),
     AgentCert(Address),
     /// DESIGN-V2 §1. Ledger time until which an open **claim window** freezes
-    /// this certificate. Written only by the ChallengeManager, through
+    /// this certificate — set only once a claim in it is proven, and reset to
+    /// `0` at settlement. Written only by the ChallengeManager, through
     /// `set_claim_freeze`, and folded into `get_cert_settlement_deadline` so
     /// that the freeze reuses the one locking mechanism the ReserveVault and
     /// AuditorStaking already read, rather than inventing a second one.
@@ -128,7 +136,7 @@ impl Registry {
         Self::bump_instance(&env);
     }
 
-    // Sadece operator imzaladı → PENDING olarak yayınlanır
+    // Operator ve agent imzaladı → PENDING olarak yayınlanır
     pub fn publish(
         env: Env,
         operator: Address,
@@ -176,12 +184,18 @@ impl Registry {
         // overwrite outright would remove renewal, and with `agent.require_auth()`
         // above a third party can no longer perform one anyway.
         //
-        // The one case that must still be refused is republishing over a
-        // certificate whose claim window is open. The old certificate's
+        // The one case refused is republishing over a certificate the
+        // ChallengeManager has frozen: `now < ClaimFreeze(prev_id)`, which it
+        // sets only when a claim in the window is proven (at filing or by the
+        // arbiter). A window holding only unproven claims — e.g. a
+        // `FakeSignature` claim awaiting the arbiter — sets no freeze and does
+        // not block republishing. While frozen, the old certificate's
         // collateral stays locked by cert id regardless, so no money escapes —
         // but `verify(agent)` would start resolving to a clean `Pending`
         // certificate and a counterparty would see no sign of the live breach.
-        // The operator and the agent can renew the moment the window closes.
+        // The operator and the agent can renew as soon as ledger time reaches
+        // the freeze (the window's `closes_at`), which can be before anyone has
+        // called `close_window` to settle it.
         if let Some(prev_id) = env
             .storage()
             .persistent()
@@ -284,10 +298,12 @@ impl Registry {
         // publish an underfunded certificate, wait for an auditor to sign it,
         // and then challenge it themselves. The `InsufficientReserve` proof is
         // true the instant the auditor signs, and under the settlement
-        // waterfall the operator gains nothing — but the auditor's whole
-        // allocation goes to the treasury for the price of gas. This closes
-        // the *accident*: an auditor can no longer be walked onto a
-        // certificate that is already fraudulent.
+        // waterfall the operator gains nothing — but the auditor's allocation
+        // is slashed to the treasury, up to the part of the shortfall the
+        // reserve cannot cover, for the price of gas. This closes the
+        // *accident*: an auditor can no longer be walked onto a certificate
+        // that is already short of its reserve. (Nothing here checks expiry or
+        // the other predicates.)
         //
         // It does **not** stop the operator withdrawing the reserve *after*
         // attestation. That is exactly what the `InsufficientReserve` proof and
@@ -342,17 +358,19 @@ impl Registry {
         // There a shortfall exists when `claimed > actual`; here attestation is
         // refused on precisely that condition. A vault holding *exactly* the
         // claimed reserve has no shortfall and is therefore attestable — the
-        // boundary belongs to the honest operator in both contracts, and
-        // `attest_and_the_shortfall_proof_agree_at_the_exact_boundary` pins the
-        // two together so they cannot drift.
+        // boundary belongs to the honest operator in both contracts.
+        // `test_attest_and_the_shortfall_proof_agree_at_the_exact_boundary`
+        // checks this side against a local copy of that comparison; it does not
+        // call the ChallengeManager, so a change there is not caught by it.
         if cert.reserve_amount > funded {
             panic!("reserve_not_funded");
         }
 
-        // The snapshot is now the amount actually at risk for *this*
-        // certificate, not the auditor's whole book. A counterparty reading
-        // `verify` sees the collateral that would actually be drawn on if this
-        // certificate turns out to be a lie.
+        // The snapshot is now the auditor's allocation for *this* certificate,
+        // not the auditor's whole book. A counterparty reading `verify` sees
+        // the auditor collateral put behind this certificate at attestation.
+        // It is a snapshot: it is not updated if the allocation is later
+        // slashed, retired or released.
         cert.auditor = Some(auditor.clone());
         cert.auditor_stake_snapshot = allocation;
         cert.status = CertStatus::Verified;
@@ -444,7 +462,7 @@ impl Registry {
             .unwrap_or(0)
     }
 
-    // ChallengeManager bunları cross-contract okur — slash kararı için gerekli alanlar
+    // PremiumVault bunu cross-contract okur — getirinin hak sahibi auditor'ü snapshot'lamak için
     pub fn get_cert_auditor(env: Env, cert_id: u64) -> Address {
         let cert: Certificate = env
             .storage()
@@ -465,7 +483,9 @@ impl Registry {
         cert.operator
     }
 
-    // ReserveVault reads this to lock a certificate's reserve until its expiry.
+    // The PaymentRouter copies this into its own storage at `enroll`; the
+    // PremiumVault and ChallengeManager read it too. The ReserveVault does not:
+    // it locks to `get_cert_settlement_deadline`, not to expiry.
     pub fn get_cert_expires_at(env: Env, cert_id: u64) -> u64 {
         let cert: Certificate = env
             .storage()
@@ -492,11 +512,14 @@ impl Registry {
         cert.issued_at
     }
 
-    /// The instant after which nothing can still be proven against this
-    /// certificate, and therefore the instant its collateral may unwind.
+    /// The instant from which no new challenge can be filed against this
+    /// certificate (`ChallengeManager::challenge` refuses at `now >= deadline`),
+    /// and therefore the instant its collateral may unwind. Claims already
+    /// filed hold it later only if one of them is proven, which sets a freeze.
     ///
     /// Both the ReserveVault (operator's reserve) and AuditorStaking (auditor's
-    /// allocation) lock to this, so the two never drift apart.
+    /// allocation) lock to at least this; each also keeps its own snapshot and
+    /// takes the later of the two.
     pub fn get_cert_settlement_deadline(env: Env, cert_id: u64) -> u64 {
         let cert: Certificate = env
             .storage()
@@ -504,9 +527,9 @@ impl Registry {
             .get(&DataKey::Certificate(cert_id))
             .expect("certificate_not_found");
         let base = cert.expires_at.saturating_add(CHALLENGE_WINDOW_SECONDS);
-        // DESIGN-V2 §1: an open claim window extends the deadline. Expiry must
-        // not let the collateral escape from underneath a window that is still
-        // aggregating claims, so the later of the two always wins.
+        // DESIGN-V2 §1: a claim freeze extends the deadline, so the later of the
+        // two always wins. The freeze is set only when a claim is proven; a
+        // window holding only unproven claims does not extend it.
         let freeze = Self::claim_freeze(&env, cert_id);
         if freeze > base {
             freeze
@@ -536,18 +559,24 @@ impl Registry {
 
         Self::bump_instance(&env);
         Self::bump(&env, &DataKey::ClaimFreeze(cert_id));
-        // The window outlives the freeze flag if the certificate itself lapses,
-        // so keep the certificate reachable for as long as the freeze is.
+        // `get_cert_settlement_deadline` reads the certificate as well as the
+        // freeze, so keep the certificate reachable for as long as the freeze
+        // entry is. (This bump also makes the call fail for a cert id that was
+        // never published.)
         Self::bump(&env, &DataKey::Certificate(cert_id));
     }
 
-    /// Ledger time until which an open claim window holds this certificate
-    /// frozen. `0` means no window is open.
+    /// Ledger time until which a proven claim holds this certificate frozen.
+    /// `0` means no freeze is set — which is also the case while a window
+    /// holds only unproven claims, and after settlement lifts it. A non-zero
+    /// value in the past means the window has closed but may not yet be settled.
     pub fn get_claim_freeze(env: Env, cert_id: u64) -> u64 {
         Self::claim_freeze(&env, cert_id)
     }
 
-    /// Whether a claim window is open on this certificate right now.
+    /// Whether a proven claim holds this certificate frozen right now
+    /// (`now < get_claim_freeze`). A window open with only unproven claims
+    /// reads as not frozen.
     pub fn is_frozen(env: Env, cert_id: u64) -> bool {
         env.ledger().timestamp() < Self::claim_freeze(&env, cert_id)
     }
@@ -1169,7 +1198,8 @@ mod tests {
         let agent = Address::generate(&env);
 
         let cert_id = publish_cert(&client, &env, &operator, &agent);
-        // The ChallengeManager opens a claim window on it.
+        // Stand in for the ChallengeManager freezing it: `mock_all_auths`
+        // satisfies the CM's `require_auth`, so no claim window is involved.
         let _ = cm;
         client.set_claim_freeze(&cert_id, &5000u64);
 
@@ -1182,8 +1212,8 @@ mod tests {
     /// The mirror of `ChallengeManager::reserve_shortfall`, written out here so
     /// the boundary test below can assert the two agree without the Registry
     /// crate depending on the ChallengeManager crate. If that function's
-    /// comparison ever changes, this one has to change with it, and the test
-    /// that uses it is the thing that notices.
+    /// comparison ever changes, this one has to be changed by hand to match:
+    /// nothing in this crate calls the real one, so no test here notices.
     fn shortfall(claimed: i128, actual: i128) -> i128 {
         if claimed > actual {
             claimed - actual
@@ -1232,7 +1262,8 @@ mod tests {
         assert!(res.is_err(), "attest must reject an underfunded reserve");
 
         // The whole point: *nothing* was recorded. The certificate is still
-        // waiting for an auditor and the auditor still owns their stake.
+        // waiting for an auditor, with no auditor or snapshot on it. (Staking
+        // is a no-op mock here, so the auditor's stake itself is not checked.)
         let cert = client.get_certificate(&cert_id);
         assert_eq!(cert.status, CertStatus::Pending);
         assert!(cert.auditor.is_none());
@@ -1262,6 +1293,8 @@ mod tests {
     /// them in *both* contracts. A vault holding exactly the claimed reserve
     /// has no shortfall, so the `InsufficientReserve` proof would fail — which
     /// means `attest` must accept it. One stroop less and both flip together.
+    /// "The proof" here is the local `shortfall` mirror, not the
+    /// ChallengeManager itself.
     #[test]
     fn test_attest_and_the_shortfall_proof_agree_at_the_exact_boundary() {
         let env = Env::default();
@@ -1312,7 +1345,7 @@ mod tests {
         client.attest(&auditor, &funded, &ALLOCATION);
     }
 
-    // ---- Defect L2: entries survive long enough to be archived -------------
+    // ---- Defect L2: entries must not archive while still needed ------------
 
     /// A contract that writes a persistent entry and never extends anything —
     /// the state every contract in this workspace was in before defect L2 was
@@ -1379,7 +1412,7 @@ mod tests {
         let cert_id = publish_cert(&client, &env, &operator, &agent);
         client.attest(&auditor, &cert_id, &ALLOCATION);
 
-        // The TTLs were actually extended, not merely written. `extend_ttl`
+        // The TTLs were actually extended, not merely written. `get_ttl`
         // reports the remaining lifetime, which is `extend_to` counted from the
         // current ledger.
         env.as_contract(&client.address, || {
