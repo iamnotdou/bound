@@ -574,8 +574,13 @@ fn reference(
         .collect();
     let mut rejected = 0i128;
     for (i, s) in specs.iter().enumerate() {
-        if !s.proven {
-            // Ruled false, false at filing, or never ruled: forfeited.
+        if !s.adjudicated && i != 0 {
+            // Never ruled, but joined a window another claim opened (the
+            // opener is the first claim seeded): the bond comes back.
+            challenger[i] += STAKE;
+        } else if !s.proven {
+            // Ruled false, false at filing, or never ruled and opened the
+            // window: forfeited.
             rejected += STAKE;
         } else {
             challenger[i] += STAKE;
@@ -1042,4 +1047,68 @@ fn test_initialize_refuses_an_arbiter_that_is_the_treasury() {
         &same,
         &STAKE,
     );
+}
+
+// ---- Only the claim that OPENED a window forfeits for going unruled ---------
+
+/// File an arbiter-gated claim through `challenge()` at `at`, joining the
+/// window if one is open. Returns (id, challenger).
+fn file_fake_signature(w: &World, at: u64) -> (u64, Address) {
+    let challenger = Address::generate(&w.env);
+    BlockTokenClient::new(&w.env, &w.token).mint(&challenger, &STAKE);
+    w.env.ledger().set_timestamp(at);
+    let id = w.cm.challenge(
+        &challenger,
+        &1u64,
+        &ProofType::FakeSignature,
+        &Address::generate(&w.env),
+        &STAKE,
+    );
+    (id, challenger)
+}
+
+/// An honest arbiter-gated claim that joins someone else's window one second
+/// before it closes gives the arbiter no time to rule. It added no lock time,
+/// so it is not the griefing the forfeit exists for: it settles as
+/// `Unadjudicated` and its bond is credited back in full, with no share of
+/// anything.
+#[test]
+fn test_an_unruled_claim_that_joined_a_window_gets_its_bond_back() {
+    let w = World::new(0, 100, 600, None);
+    let seeded = w.seed(&[upheld(50)]);
+    let (joiner, joiner_addr) = file_fake_signature(&w, CLAIM_WINDOW_SECONDS - 1);
+    assert_eq!(w.cm.get_window(&1u64).unwrap().claims.len(), 2);
+
+    w.settle();
+
+    assert!(w.cm.get_challenge(&joiner).verdict == Verdict::Unadjudicated);
+    assert_eq!(w.cm.payout_of(&joiner_addr), STAKE);
+    assert!(w.cm.get_challenge(&seeded[0].id).verdict == Verdict::ChallengeWins);
+    assert_eq!(w.cm.get_bounty_pool(), 0);
+}
+
+/// Both in one window: the unruled claim that opened it forfeits, the unruled
+/// claim that joined it does not, and the hygiene bounty is paid from the
+/// opener's forfeited bond (and a ruled-false claim's) but never from the
+/// joiner's.
+#[test]
+fn test_opener_forfeits_and_joiner_does_not_in_one_window() {
+    let w = World::new(0, 100, 600, None);
+    let seeded = w.seed(&[unruled(), ruled_false(), upheld(0)]);
+    let (joiner, joiner_addr) = file_fake_signature(&w, CLAIM_WINDOW_SECONDS - 1);
+
+    w.settle();
+
+    assert!(w.cm.get_challenge(&seeded[0].id).verdict == Verdict::ChallengeFails);
+    assert!(w.cm.get_challenge(&seeded[1].id).verdict == Verdict::ChallengeFails);
+    assert!(w.cm.get_challenge(&seeded[2].id).verdict == Verdict::ChallengeWins);
+    assert!(w.cm.get_challenge(&joiner).verdict == Verdict::Unadjudicated);
+    // The hygiene bounty: the two forfeited bonds, all to the one admitted
+    // claim, on top of its own bond.
+    assert_eq!(w.cm.payout_of(&seeded[2].challenger), STAKE + 2 * STAKE);
+    assert_eq!(w.cm.payout_of(&seeded[0].challenger), 0);
+    assert_eq!(w.cm.payout_of(&joiner_addr), STAKE);
+    assert_eq!(w.cm.get_bounty_pool(), 0);
+    assert_eq!(w.cm.get_bonds_held(), 0);
+    assert_eq!(w.balance(&w.cm_id), 3 * STAKE + STAKE);
 }

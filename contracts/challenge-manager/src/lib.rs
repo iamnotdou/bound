@@ -42,20 +42,19 @@ pub enum Verdict {
     /// close: admitted to settlement.
     ChallengeWins,
     /// Wrong at filing, ruled false by the arbiter, or an arbiter-gated claim
-    /// the arbiter never ruled on. The bond is forfeited — this is the only
-    /// outcome that forfeits one.
+    /// that opened the window and was never ruled on. The bond is forfeited —
+    /// this is the only outcome that forfeits one.
     ChallengeFails,
     /// DESIGN-V2 §2. Right at filing, remedied by the operator before the
     /// window was settled. The bond is credited back **in full** and, unless another
     /// claim in the window is admitted, the certificate survives and nobody is
     /// slashed.
     Cured,
-    /// NEVER WRITTEN BY THIS VERSION. It marked an arbiter-gated claim
-    /// (`FakeSignature`) the arbiter never ruled on, settled with its bond
-    /// refunded. Such a claim now settles as `ChallengeFails` (see
-    /// `classify`). The variant stays so the type, and the bindings generated
-    /// from it, do not change, and so records written by an earlier version
-    /// still decode.
+    /// An unruled arbiter-gated claim (`FakeSignature`) that JOINED a window
+    /// someone else opened. Its bond is credited back in full and it shares in
+    /// nothing: it added no lock time, and may have joined too late for the
+    /// arbiter to rule. An unruled claim that OPENED the window settles as
+    /// `ChallengeFails` instead (see `classify`).
     Unadjudicated,
 }
 
@@ -711,9 +710,9 @@ impl ChallengeManager {
             }
             // A forged auditor signature leaves no on-chain trace to read, so
             // there is nothing to evaluate at filing. It is recorded
-            // un-adjudicated and waits for `resolve_by_arbiter`; if no ruling
-            // comes before the window closes, it fails and its bond is
-            // forfeited (see `classify`).
+            // un-adjudicated and waits for `resolve_by_arbiter`. If no ruling
+            // comes before the window closes it forfeits its bond if it opened
+            // the window, and gets it back if it joined one (see `classify`).
             ProofType::FakeSignature => (false, 0i128, false),
         };
 
@@ -763,17 +762,18 @@ impl ChallengeManager {
         // normally — it simply does not lock the operator's reserve or the
         // auditor's allocation while it does so.
         //
-        // AND AN UNRULED ONE NOW FORFEITS ITS BOND. The window it opens still
-        // has to run its 72 hours, and once a proven claim joins it the
-        // certificate is frozen until it settles; a refunded bond made holding
-        // that window open free. So a claim the arbiter never rules on settles
-        // as `ChallengeFails`, its bond into the bounty pool like any other
-        // failed claim's (`classify`). Whoever files an arbiter-gated claim
-        // carries the risk that the arbiter does not find it worth upholding;
-        // the minimum bond is the price of the attempt. (The earlier rule —
-        // refund in full, because "a claim nobody judged is not a claim the
-        // challenger got wrong" — is why `Verdict::Unadjudicated` exists; it is
-        // no longer written.)
+        // AND AN UNRULED ONE THAT OPENED THE WINDOW FORFEITS ITS BOND. The
+        // window it opens still has to run its 72 hours, and once a proven
+        // claim joins it the certificate is frozen until it settles; a
+        // refunded bond made opening that window free. So an arbiter-gated
+        // claim that opened the window and never got a ruling settles as
+        // `ChallengeFails`, its bond into the bounty pool like any other failed
+        // claim's (`classify`); the minimum bond is the price of the attempt.
+        // One that JOINED an existing window added no lock time, and an honest
+        // claimant joining near `closes_at` may leave the arbiter no time to
+        // rule, so it settles as `Verdict::Unadjudicated` with its bond
+        // credited back in full — "a claim nobody judged is not a claim the
+        // challenger got wrong" still holds for it.
         //
         // THE FREEZE STILL ATTACHES THE MOMENT ANYTHING BACKS THE CLAIM: a
         // predicate that proved true at filing (below, in both branches, because
@@ -1302,7 +1302,8 @@ impl ChallengeManager {
                         .remove(&DataKey::Settling(cert_id));
                     return;
                 }
-                match Self::classify(env, &ch, &mut s) {
+                let opened = id == w.claims.get(0).unwrap();
+                match Self::classify(env, &ch, &mut s, opened) {
                     Verdict::ChallengeFails => s.rejected_stake += ch.stake,
                     Verdict::ChallengeWins => {
                         s.admitted += 1;
@@ -1336,7 +1337,8 @@ impl ChallengeManager {
             while budget > 0 && s.cursor < n {
                 let id = w.claims.get(s.cursor).unwrap();
                 let ch = Self::get(env, id);
-                Self::pay_claim(env, id, &ch, &mut s);
+                let opened = id == w.claims.get(0).unwrap();
+                Self::pay_claim(env, id, &ch, &mut s, opened);
                 s.cursor += 1;
                 budget -= 1;
             }
@@ -1358,19 +1360,34 @@ impl ChallengeManager {
     }
 
     /// The verdict a claim settles to. `ChallengeWins` here means "admitted".
-    fn classify(env: &Env, ch: &Challenge, s: &mut Settlement) -> Verdict {
-        if !ch.adjudicated || !ch.proven {
+    ///
+    /// `opened` is whether this claim is the one that opened the window: the
+    /// window's first claim. A window is created holding exactly its opener
+    /// and only ever appended to, so `claims[0]` is the opener for the
+    /// window's whole life — an abandoned early close leaves the window
+    /// untouched, and a later window on the same certificate is a new entry
+    /// with its own first claim.
+    fn classify(env: &Env, ch: &Challenge, s: &mut Settlement, opened: bool) -> Verdict {
+        if !ch.adjudicated && !opened {
+            // An arbiter-gated claim nobody ruled on that JOINED a window
+            // another claim opened. It added no lock time — the window would
+            // have run to `closes_at` without it — and an honest claimant who
+            // joins near the end may give the arbiter no time to rule at all.
+            // So its bond is credited back in full; it shares in nothing.
+            Verdict::Unadjudicated
+        } else if !ch.adjudicated || !ch.proven {
             // Wrong at filing, ruled false by the arbiter, or an arbiter-gated
-            // claim nobody ruled on. The only outcome that forfeits a bond,
-            // and a later cure cannot launder it into anything else.
+            // claim nobody ruled on that OPENED the window. The only outcome
+            // that forfeits a bond, and a later cure cannot launder it into
+            // anything else.
             //
-            // THE UNRULED CASE FORFEITS TOO. A `FakeSignature` claim that
-            // never got a ruling used to settle as `Unadjudicated` with its
-            // bond refunded, so filing one held a window open — and the
-            // certificate's collateral with it, once anything joined — for 72
-            // hours at no cost but gas. A claim nobody upheld is a claim that
-            // failed; whoever files an arbiter-gated claim takes on the risk
-            // that the arbiter does not find it worth upholding.
+            // THE UNRULED OPENER FORFEITS. A `FakeSignature` claim that opens
+            // a window and never gets a ruling used to settle with its bond
+            // refunded, so opening one held a window open — and the
+            // certificate's collateral with it, once a proven claim joined —
+            // for 72 hours at no cost but gas. The opener is the claim that
+            // bought that time, so the opener carries the risk that the
+            // arbiter does not find it worth upholding.
             Verdict::ChallengeFails
         } else if !Self::live_predicate(env, ch, s) {
             // DESIGN-V2 §2, mechanism 2: right at filing, fixed since.
@@ -1434,9 +1451,13 @@ impl ChallengeManager {
     /// payout balance (`credit`), withdrawn later by `withdraw_payout`. The
     /// money is already in this contract — bonds since filing, every pot
     /// since `price`.
-    fn pay_claim(env: &Env, id: u64, ch: &Challenge, s: &mut Settlement) {
-        match Self::classify(env, ch, s) {
+    fn pay_claim(env: &Env, id: u64, ch: &Challenge, s: &mut Settlement, opened: bool) {
+        match Self::classify(env, ch, s, opened) {
             Verdict::ChallengeFails => Self::reject(env, id),
+            Verdict::Unadjudicated => {
+                Self::return_bond(env, ch);
+                Self::record(env, id, ch, Verdict::Unadjudicated);
+            }
             Verdict::Cured => {
                 Self::return_bond(env, ch);
                 Self::record(env, id, ch, Verdict::Cured);
