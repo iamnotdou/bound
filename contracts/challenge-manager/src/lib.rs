@@ -11,7 +11,7 @@
 // dollar figure stays legible.
 #![allow(clippy::inconsistent_digit_grouping)]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token, Address, Env, IntoVal, Symbol, Vec,
+    contract, contractimpl, contracttype, token, Address, Env, IntoVal, Symbol, Vec, I256,
 };
 
 #[contracttype]
@@ -185,6 +185,23 @@ const HYGIENE_BOUNTY: i128 = 10_0000000; // $10
 /// hidden. 72 hours is DESIGN-V2 §1's proposal, not a researched number.
 const CLAIM_WINDOW_SECONDS: u64 = 72 * 60 * 60;
 
+/// The freeze written for a window backed by a proven or upheld claim: "until
+/// this window is settled". The Registry has no such state, so it is spelled as
+/// the largest timestamp there is, which no ledger reaches; every settlement
+/// path (`settle_window`, reached from `close_window` and `close_window_early`)
+/// writes the freeze back to 0.
+///
+/// It cannot be held forever by inaction: `close_window` is permissionless from
+/// `closes_at` on, so any claimant, the operator or the auditor can end it.
+/// What would hold it is a settlement that cannot run. Overflow is ruled out
+/// by `MAX_HARM`, which bounds every harm entering a window so the
+/// overflow-checked waterfall cannot panic on arithmetic. A window with more
+/// claims than one transaction can read is NOT ruled out here: nothing caps
+/// the claim count, and `settle_window` reads every claim. While it stands, the Registry's settlement deadline is `u64::MAX`
+/// too; nothing in this contract adds to that deadline, so it never overflows
+/// here.
+const FROZEN_UNTIL_SETTLED: u64 = u64::MAX;
+
 /// DESIGN-V2 §7. How long after `expires_at` a payment is still treated as
 /// ordinary business rather than evidence of an expired covenant.
 ///
@@ -204,6 +221,35 @@ const GRACE_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 /// of unprovable late payments it creates is bounded by the same number the
 /// certificate already advertises to its counterparties.
 const DE_MINIMIS_FLOOR_BPS: i128 = 10;
+
+/// The largest harm any claim may carry into a settlement: 10^24 stroops, i.e.
+/// 10^17 USDC at 7 decimals — some five orders of magnitude above world GDP.
+///
+/// WHY A CEILING. A window backed by a proven or upheld claim stays frozen
+/// until it is settled (`FROZEN_UNTIL_SETTLED`), and the settlement uses
+/// overflow-checked arithmetic. A harm large enough to overflow it would make
+/// every `close_window` panic and freeze the certificate for good, so the
+/// number is bounded where it enters: `resolve_by_arbiter` refuses anything
+/// above it (`harm_too_large`), and `insufficient_reserve_harm` clamps the
+/// predicate's shortfall to it. No other harm exists: the two hygiene
+/// predicates record zero.
+///
+/// THE DERIVATION. Let `H` = this constant and `N` the number of claims in one
+/// window. Nothing caps `N` except its type — the claim list and every loop
+/// over it index with `u32` — so `N < 2^32` is the only bound used here.
+///
+/// * Every weight is at most `H` (an arbiter harm, or a share of one clamped
+///   shortfall), so `total_harm`, `arbitrated_harm` and every pot sized from
+///   them (`victim_pool`, `victim_cap`, the forfeited premium received) are at
+///   most `N * H < 2^32 * 10^24 ≈ 4.3e33`.
+/// * The fee is `total_harm * CHALLENGER_FEE_BPS`, at most `4.3e36` — about
+///   40 times below `i128::MAX ≈ 1.7e38`. This is the binding term.
+/// * `distribute`'s `pool * weight` could reach `N * H * H ≈ 4.3e57`, which no
+///   useful `H` keeps inside an `i128`, so that one product is formed in
+///   `I256` (at most `2^255`); its quotient is at most `pool` and fits back.
+/// * `reserve + allocation` are token amounts, not harms, and are summed with
+///   `saturating_add`, which leaves `min(total_harm, ..)` unchanged.
+pub const MAX_HARM: i128 = 1_000_000_000_000_000_000_000_000;
 
 /// A structural mirror of `payment_router::PostExpiry`.
 ///
@@ -378,10 +424,11 @@ impl ChallengeManager {
     ///    it changes nothing, it is rejected at close, and that is exactly what
     ///    §2 asks for when a claim is filed after a cure.
     ///
-    /// `victim` is the counterparty to be compensated if the claim is upheld
-    /// with a harm the arbiter stated. It is whatever address the challenger
-    /// names, unchecked; a claim settled on its predicate alone pays no victim
-    /// (R2, in `settle_fraud`).
+    /// `victim` is only the challenger's suggestion of who should be
+    /// compensated. It is stored unchecked and never paid as such: a claim
+    /// settled on its predicate alone pays no victim (R2, in `settle_fraud`),
+    /// and a claim the arbiter upholds has its victim replaced by the address
+    /// the arbiter names in `resolve_by_arbiter`.
     pub fn challenge(
         env: Env,
         challenger: Address,
@@ -455,10 +502,13 @@ impl ChallengeManager {
         // ordering: `get_cert_settlement_deadline` returns the LATER of
         // `expires_at + CHALLENGE_WINDOW_SECONDS` and the freeze this contract
         // wrote when a proven claim opened or joined the window, or when the
-        // arbiter upheld one in it. While such a window is open the freeze is
-        // its `closes_at`, which is in the future by construction, so joining
-        // claims pass this check and the window runs to completion and settles
-        // exactly as it would have. (A window holding no proven or upheld claim
+        // arbiter upheld one in it. That freeze is `FROZEN_UNTIL_SETTLED`
+        // (`u64::MAX`), so while such a window is unsettled the deadline is
+        // `u64::MAX`: joining claims pass this check until `closes_at` (where
+        // `claim_window_closed` above stops them), and the window runs to
+        // completion and settles exactly as it would have. Settlement writes
+        // the freeze back to 0, so afterwards the deadline is the plain
+        // `expires_at + CHALLENGE_WINDOW_SECONDS` again. (A window holding no proven or upheld claim
         // — e.g. only an unruled arbiter-gated one — carries no freeze — see
         // R3 below — so past `expires_at + CHALLENGE_WINDOW_SECONDS` it admits
         // no further claims.)
@@ -580,6 +630,15 @@ impl ChallengeManager {
         // (`resolve_by_arbiter`). So the collateral is held whenever there is
         // something to hold it for, and only then.
         //
+        // AND IT HOLDS UNTIL THE WINDOW IS SETTLED, not until `closes_at`. The
+        // freeze is `FROZEN_UNTIL_SETTLED`, lifted only by `settle_window`.
+        // Ending it at `closes_at` left a gap before anyone called
+        // `close_window` in which the operator could republish for the agent
+        // (so an `ExpiredCertificate` claim read `Cured`) and the reserve and
+        // allocation could unwind ahead of the settlement that was owed them.
+        // The gap is not a trap: anyone may call `close_window` from
+        // `closes_at` on.
+        //
         // THE COST, STATED PLAINLY. An upheld `FakeSignature` finding can settle
         // against collateral that has already unwound. The exposure is bounded
         // and nameable rather than open-ended: the reserve and the allocation are
@@ -598,10 +657,10 @@ impl ChallengeManager {
                 Self::bump(&env, &DataKey::Window(cert_id));
                 // A proven claim joining a window an arbiter-gated claim opened
                 // has to freeze it now — the window itself did not. Re-freezing
-                // an already-frozen certificate to the same `closes_at` is
-                // idempotent, and `closes_at` never moves once a window is open.
+                // an already-frozen certificate to the same
+                // `FROZEN_UNTIL_SETTLED` is idempotent.
                 if proven {
-                    Self::freeze(&env, cert_id, w.closes_at);
+                    Self::freeze(&env, cert_id, FROZEN_UNTIL_SETTLED);
                 }
             }
             None => {
@@ -628,7 +687,7 @@ impl ChallengeManager {
                 // The only other claim that reaches this line is an
                 // arbiter-gated one, which deliberately freezes nothing.
                 if proven {
-                    Self::freeze(&env, cert_id, closes_at);
+                    Self::freeze(&env, cert_id, FROZEN_UNTIL_SETTLED);
                 }
             }
         }
@@ -677,18 +736,39 @@ impl ChallengeManager {
     /// from the operator's own money for this certificate (its reserve and its
     /// forfeited premium), and the slash still goes only to the treasury. The
     /// auditor's stake therefore cannot be steered to anyone. The operator's
-    /// money can: `victim` is whatever address the challenger named, so an
+    /// money can, by design, to the address the arbiter names (below): an
     /// arbiter who upholds a claim and overstates its harm directs up to the
-    /// reserve plus the accrued premium to that address. The rails bound how
-    /// much, not to whom. Overstating harm also dilutes the honest claimants
-    /// sharing the window, which is a real cost and is recorded as such in
-    /// DESIGN-V2 §10.
-    pub fn resolve_by_arbiter(env: Env, challenge_id: u64, fraud_proven: bool, harm: i128) {
+    /// reserve plus the accrued premium there. The rails bound how much, and
+    /// the arbiter — not the challenger — decides to whom. Overstating harm
+    /// also dilutes the honest claimants sharing the window, which is a real
+    /// cost and is recorded as such in DESIGN-V2 §10.
+    ///
+    /// THE ARBITER NAMES THE VICTIM. The `victim` a challenger passes to
+    /// `challenge` is only a suggestion: anyone can file, so it could be the
+    /// challenger's own address. When the arbiter upholds a claim
+    /// (`fraud_proven == true`) the stored `victim` is replaced by the
+    /// `victim` given here, and every victim payout in `settle_fraud` reads the
+    /// stored value. On a re-ruling the latest upheld ruling's victim wins. On
+    /// a rejection (`fraud_proven == false`) the argument is ignored and the
+    /// stored victim is left as it was — it pays nothing unless a later ruling
+    /// upholds the claim, which names a victim again.
+    pub fn resolve_by_arbiter(
+        env: Env,
+        challenge_id: u64,
+        fraud_proven: bool,
+        harm: i128,
+        victim: Address,
+    ) {
         let arbiter: Address = env.storage().instance().get(&DataKey::Arbiter).unwrap();
         arbiter.require_auth();
 
         if harm < 0 {
             panic!("invalid_harm");
+        }
+        // The ceiling that keeps every settlement of this window computable;
+        // see `MAX_HARM` for the derivation.
+        if harm > MAX_HARM {
+            panic!("harm_too_large");
         }
         // A rejected challenge has no harm to quantify. Requiring the zero
         // explicitly, rather than silently ignoring the argument, means a
@@ -776,6 +856,9 @@ impl ChallengeManager {
         ch.harm = harm;
         ch.adjudicated = true;
         ch.arbitrated = true;
+        if fraud_proven {
+            ch.victim = victim;
+        }
         env.storage()
             .persistent()
             .set(&DataKey::Challenge(challenge_id), &ch);
@@ -787,16 +870,17 @@ impl ChallengeManager {
         // An arbiter-gated claim no longer freezes anything at filing, so that
         // an ignored one buys the griefer nothing. The instant the arbiter
         // UPHOLDS it, though, there is a finding to settle and the collateral
-        // must stay put until the window closes. This is that moment.
+        // must stay put until the window is settled. This is that moment.
         //
-        // Idempotent by construction: `closes_at` is fixed when the window opens,
-        // so any predicate-proven claim in the same window has written exactly
-        // this value already (if there is one; otherwise this is the first
-        // freeze). A rejection writes nothing — it neither sets a freeze nor
-        // lifts one an earlier upholding wrote — and the window may be closed
-        // early anyway.
+        // Idempotent by construction: the value is always
+        // `FROZEN_UNTIL_SETTLED`, so any predicate-proven claim or earlier
+        // upholding in the same window has written exactly this value already
+        // (if there is one; otherwise this is the first freeze). A rejection
+        // writes nothing — it neither sets a freeze nor lifts one an earlier
+        // upholding wrote; only the settlement lifts it, and the window may be
+        // closed early anyway.
         if fraud_proven {
-            Self::freeze(&env, ch.cert_id, w.closes_at);
+            Self::freeze(&env, ch.cert_id, FROZEN_UNTIL_SETTLED);
         }
     }
 
@@ -808,9 +892,11 @@ impl ChallengeManager {
     // There is deliberately no reward for calling it: a bounty here would be a
     // second pot to game, and there is no need for one, because nobody in the
     // window is paid a stroop until somebody calls it. Every claimant is
-    // motivated to be that somebody, and any of them can be. The freeze lasts
-    // only until `closes_at`, not until this call: past it the collateral is
-    // held by nothing but the certificate's ordinary settlement deadline.
+    // motivated to be that somebody, and any of them can be. A window backed
+    // by a proven or upheld claim keeps the certificate frozen until this call
+    // (or `close_window_early`) settles it, not merely until `closes_at`; so
+    // the operator and the auditor, whose collateral it holds, are motivated
+    // to call it too.
     //
     // WHAT "ADMITTED" MEANS, and it is two different questions:
     //
@@ -1163,6 +1249,10 @@ impl ChallengeManager {
     /// Registry already publishes and that both money contracts already refuse
     /// to release before. One mechanism, three enforcement points, no way for
     /// them to drift apart.
+    ///
+    /// Only two values are ever written: `FROZEN_UNTIL_SETTLED`, once a proven
+    /// or upheld claim backs the window (R3), and 0, by every settlement.
+    /// There is no timed freeze; the lock ends when the window is settled.
     fn freeze(env: &Env, cert_id: u64, until: u64) {
         let registry: Address = env.storage().instance().get(&DataKey::Registry).unwrap();
         env.invoke_contract::<()>(
@@ -1224,7 +1314,16 @@ impl ChallengeManager {
         if !Self::cert_is_verified(env, cert_id) {
             return 0;
         }
-        Self::reserve_shortfall(env, cert_id)
+        // Clamped to `MAX_HARM`, so a predicate harm obeys the same ceiling as
+        // an arbiter's and an arbiter can always confirm it (R4's floor never
+        // sits above the ceiling). The clamp does not change the predicate:
+        // a positive shortfall stays positive.
+        let short = Self::reserve_shortfall(env, cert_id);
+        if short > MAX_HARM {
+            MAX_HARM
+        } else {
+            short
+        }
     }
 
     /// The raw comparison behind `insufficient_reserve_harm`: how far this
@@ -1320,10 +1419,11 @@ impl ChallengeManager {
     /// resolution". A renewal filed after the late payment therefore also
     /// defeats the proof, which is a cure path in the sense of §2. A renewal
     /// before the filing makes the claim false at filing, so it is rejected
-    /// and its bond forfeited. A renewal after the filing resolves the claim as
-    /// `Cured`, bond back whole — but while the proven claim's freeze holds the
-    /// Registry refuses to publish the renewal (`claim_window_open`), so that
-    /// can only happen between `closes_at` and the `close_window` call. The coarseness
+    /// and its bond forfeited. A renewal after the filing cannot happen before
+    /// settlement: the proven claim freezes the certificate until its window is
+    /// settled (`FROZEN_UNTIL_SETTLED`), and the Registry refuses to publish a
+    /// renewal for the agent while it is frozen (`claim_window_open`). So a
+    /// claim proven at filing is not cured by renewal. The coarseness
     /// itself remains, errs toward not killing a certificate, and is recorded
     /// as an open gap in `docs/DESIGN-V2.md` §10 rather than silently
     /// accepted.
@@ -1423,8 +1523,9 @@ impl ChallengeManager {
     }
 
     /// The instant this certificate's collateral may unwind, read live so that
-    /// an open claim window's extension is included. See the R1 rail in
-    /// `challenge`.
+    /// an open claim window's extension is included — `u64::MAX` while a
+    /// window backed by a proven or upheld claim is unsettled. See the R1 rail
+    /// in `challenge`.
     fn cert_settlement_deadline(env: &Env, cert_id: u64) -> u64 {
         env.invoke_contract(
             &Self::registry(env),
@@ -1523,10 +1624,13 @@ impl ChallengeManager {
         // never exceed the harm actually proven, nor the collateral this
         // certificate carries. The challenger fee (step 2, out of reserve left
         // after the draw) and the forfeited premium (step 4) are paid on top.
-        let payable = if total_harm < reserve + allocation {
+        // `saturating_add`: two token balances, not harms, and `total_harm` is
+        // far below `i128::MAX`, so saturating cannot change the minimum.
+        let collateral = reserve.saturating_add(allocation);
+        let payable = if total_harm < collateral {
             total_harm
         } else {
-            reserve + allocation
+            collateral
         };
 
         // ---- WHO MAY BE PAID COMPENSATION -------------------------------
@@ -1567,7 +1671,8 @@ impl ChallengeManager {
         //
         // THE COST, STATED PLAINLY. The protocol's only trustless proof no
         // longer compensates anyone directly. A victim's compensation now
-        // always requires the arbiter to uphold and size a claim naming them. That narrows the
+        // always requires the arbiter to uphold a claim, size it and name them
+        // as its victim. That narrows the
         // trustless surface and it contradicts earlier framing; it is recorded
         // in DESIGN-V2 §1 and §10 rather than hidden.
         // The compensable claims and their total. `arbitrated_harm` — not
@@ -1594,13 +1699,16 @@ impl ChallengeManager {
 
         // 1. Victim compensation — from the OPERATOR'S OWN RESERVE for THIS
         //    certificate only, split pro rata across every admitted claim that
-        //    an arbiter assessed.
+        //    an arbiter assessed, each to the victim the arbiter named when it
+        //    upheld the claim (an admitted arbitrated claim's last ruling was
+        //    necessarily an upholding, so `ch.victim` is always the arbiter's
+        //    address, never the challenger's suggestion).
         //
-        //    ATTACK CLOSED: self-dealing. A colluding operator that names an
-        //    address it controls as "victim" is moving money from its left
-        //    pocket to its right. Manufacturing a proof against yourself
-        //    extracts nothing, so the permissiveness of victim naming stops
-        //    mattering.
+        //    ATTACK CLOSED: self-dealing. A colluding operator that gets an
+        //    address it controls named as "victim" is moving money from its
+        //    left pocket to its right. Manufacturing a proof against yourself
+        //    extracts nothing. A challenger naming itself extracts nothing
+        //    either: its suggestion is never paid.
         //
         //    ATTACK CLOSED: foreclosure. Under the old lifecycle this pot was
         //    handed whole to whoever settled first. It is now shared by every
@@ -1834,7 +1942,8 @@ impl ChallengeManager {
     /// Hand out `pool` in proportion to each admitted claim's weight, and
     /// report the total actually handed out.
     ///
-    /// `pool * weight / total_harm`, truncating. The sum of the truncated shares
+    /// `pool * weight / total_harm`, truncating, with the product formed in
+    /// `I256` because it can exceed an `i128` (see `MAX_HARM`). The sum of the truncated shares
     /// is at most `pool`, never more, so this can never conjure a stroop; the
     /// caller routes the shortfall to the treasury so it can never strand one
     /// either. A claim whose share rounds to zero is paid nothing, which is
@@ -1858,7 +1967,11 @@ impl ChallengeManager {
         let mut i: u32 = 0;
         while i < admitted.len() {
             let ch = Self::get(env, admitted.get(i).unwrap());
-            let share = pool * weights.get(i).unwrap() / total_harm;
+            let share = I256::from_i128(env, pool)
+                .mul(&I256::from_i128(env, weights.get(i).unwrap()))
+                .div(&I256::from_i128(env, total_harm))
+                .to_i128()
+                .unwrap();
             if share > 0 {
                 pay(&ch, share);
                 paid += share;
@@ -2027,14 +2140,35 @@ mod tests {
     /// The freeze is a cross-contract call into the Registry, and
     /// `resolve_by_arbiter` now makes it when it upholds a claim (R3). These
     /// unit tests are not the cross-contract harness, so the Registry is a stub
-    /// that accepts `set_claim_freeze` and records nothing. What a freeze
-    /// actually does to the collateral is asserted in `integration-tests`.
+    /// that records the last `set_claim_freeze` value and nothing else. What a
+    /// freeze actually does to the collateral is asserted in
+    /// `integration-tests`.
     #[contract]
     struct RegistryStub;
 
+    #[contracttype]
+    enum FreezeKey {
+        Until,
+    }
+
     #[contractimpl]
     impl RegistryStub {
-        pub fn set_claim_freeze(_env: Env, _cert_id: u64, _until: u64) {}
+        pub fn set_claim_freeze(env: Env, _cert_id: u64, until: u64) {
+            env.storage().instance().set(&FreezeKey::Until, &until);
+        }
+        pub fn get_claim_freeze(env: Env, _cert_id: u64) -> u64 {
+            env.storage().instance().get(&FreezeKey::Until).unwrap_or(0)
+        }
+    }
+
+    /// The freeze the ChallengeManager last wrote into `RegistryStub`.
+    fn frozen_until(env: &Env, contract_id: &Address) -> u64 {
+        let registry: Address = env
+            .as_contract(contract_id, || {
+                env.storage().instance().get(&DataKey::Registry)
+            })
+            .unwrap();
+        RegistryStubClient::new(env, &registry).get_claim_freeze(&1u64)
     }
 
     fn init_client(env: &Env) -> (ChallengeManagerClient<'_>, Address) {
@@ -2128,7 +2262,7 @@ mod tests {
         env.mock_all_auths();
         let (client, contract_id) = init_client(&env);
         seed_pending(&env, &contract_id);
-        client.resolve_by_arbiter(&1u64, &true, &-1i128);
+        client.resolve_by_arbiter(&1u64, &true, &-1i128, &Address::generate(&env));
     }
 
     /// A rejected challenge has no harm to quantify. Stating one anyway is a
@@ -2140,7 +2274,7 @@ mod tests {
         env.mock_all_auths();
         let (client, contract_id) = init_client(&env);
         seed_pending(&env, &contract_id);
-        client.resolve_by_arbiter(&1u64, &false, &100_0000000i128);
+        client.resolve_by_arbiter(&1u64, &false, &100_0000000i128, &Address::generate(&env));
     }
 
     /// The arbiter adjudicates one claim; the money still moves at window
@@ -2153,7 +2287,7 @@ mod tests {
         let (client, contract_id) = init_client(&env);
         seed_pending(&env, &contract_id);
 
-        client.resolve_by_arbiter(&1u64, &true, &250_0000000i128);
+        client.resolve_by_arbiter(&1u64, &true, &250_0000000i128, &Address::generate(&env));
 
         let ch = client.get_challenge(&1u64);
         assert!(ch.adjudicated);
@@ -2177,7 +2311,7 @@ mod tests {
         let (client, contract_id) = init_client(&env);
         seed_pending(&env, &contract_id);
         env.ledger().set_timestamp(CLAIM_WINDOW_SECONDS);
-        client.resolve_by_arbiter(&1u64, &true, &1i128);
+        client.resolve_by_arbiter(&1u64, &true, &1i128, &Address::generate(&env));
     }
 
     /// A window cannot be closed before its time. Anyone may call it, but not
@@ -2221,6 +2355,7 @@ mod tests {
         #[contracttype]
         enum StubKey {
             Verified,
+            Freeze,
         }
 
         #[contractimpl]
@@ -2240,7 +2375,12 @@ mod tests {
             pub fn get_cert_settlement_deadline(_env: Env, _cert_id: u64) -> u64 {
                 u64::MAX
             }
-            pub fn set_claim_freeze(_env: Env, _cert_id: u64, _until: u64) {}
+            pub fn set_claim_freeze(env: Env, _cert_id: u64, until: u64) {
+                env.storage().instance().set(&StubKey::Freeze, &until);
+            }
+            pub fn get_claim_freeze(env: Env, _cert_id: u64) -> u64 {
+                env.storage().instance().get(&StubKey::Freeze).unwrap_or(0)
+            }
         }
 
         /// A reserve vault holding nothing for any certificate: the state of
@@ -2339,6 +2479,265 @@ mod tests {
         assert_eq!(ch.harm, 10_000_0000000);
         assert!(ch.verdict == Verdict::Pending);
         assert!(client.get_window(&1u64).is_some());
+    }
+
+    // ---- Freeze until settled, and the arbiter names the victim -----------
+
+    /// A claim proven at filing freezes the certificate until the window is
+    /// SETTLED, not merely until `closes_at`: the freeze written is `u64::MAX`.
+    #[test]
+    fn test_a_proven_filing_freezes_until_settled() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, challenger, _token) = init_reserve_case(&env, true);
+
+        client.challenge(
+            &challenger,
+            &1u64,
+            &ProofType::InsufficientReserve,
+            &Address::generate(&env),
+            &100_0000000i128,
+        );
+
+        let registry: Address = env
+            .as_contract(&client.address, || {
+                env.storage().instance().get(&DataKey::Registry)
+            })
+            .unwrap();
+        let frozen = CertRegistryStubClient::new(&env, &registry).get_claim_freeze(&1u64);
+        assert_eq!(frozen, u64::MAX);
+    }
+
+    /// The arbiter upholding a claim freezes the certificate until the window
+    /// is settled, not merely until `closes_at`.
+    #[test]
+    fn test_an_upheld_ruling_freezes_until_settled() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, contract_id) = init_client(&env);
+        seed_pending(&env, &contract_id);
+
+        client.resolve_by_arbiter(&1u64, &true, &1i128, &Address::generate(&env));
+        assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
+    }
+
+    /// The freeze outlives `closes_at` and is lifted by the settlement itself.
+    /// A later rejection by the arbiter does not lift it; the natural close,
+    /// called after `closes_at`, does.
+    #[test]
+    fn test_close_window_lifts_the_freeze() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, contract_id) = init_client(&env);
+        seed_pending(&env, &contract_id);
+
+        client.resolve_by_arbiter(&1u64, &true, &1i128, &Address::generate(&env));
+        client.resolve_by_arbiter(&1u64, &false, &0i128, &Address::generate(&env));
+        assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
+
+        env.ledger().set_timestamp(CLAIM_WINDOW_SECONDS + 1_000);
+        assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
+        assert_eq!(client.window_closes_at(&1u64), CLAIM_WINDOW_SECONDS);
+
+        client.close_window(&1u64);
+        assert_eq!(frozen_until(&env, &contract_id), 0);
+        assert_eq!(client.window_closes_at(&1u64), 0);
+        assert!(client.get_challenge(&1u64).verdict == Verdict::ChallengeFails);
+    }
+
+    /// The early close is a settlement too, and lifts the freeze the same way.
+    #[test]
+    fn test_close_window_early_lifts_the_freeze() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, contract_id) = init_client(&env);
+        seed_pending(&env, &contract_id);
+
+        client.resolve_by_arbiter(&1u64, &true, &1i128, &Address::generate(&env));
+        client.resolve_by_arbiter(&1u64, &false, &0i128, &Address::generate(&env));
+        assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
+
+        client.close_window_early(&1u64);
+        assert_eq!(frozen_until(&env, &contract_id), 0);
+        assert_eq!(client.window_closes_at(&1u64), 0);
+    }
+
+    /// An upheld ruling replaces the challenger's suggested victim with the
+    /// arbiter's. A later upheld ruling wins; a rejection leaves the last
+    /// upheld victim in place.
+    #[test]
+    fn test_the_arbiter_names_the_victim() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, contract_id) = init_client(&env);
+        seed_pending(&env, &contract_id);
+        let suggested = client.get_challenge(&1u64).victim;
+
+        let first = Address::generate(&env);
+        client.resolve_by_arbiter(&1u64, &true, &10i128, &first);
+        assert!(client.get_challenge(&1u64).victim == first);
+        assert!(first != suggested);
+
+        let second = Address::generate(&env);
+        client.resolve_by_arbiter(&1u64, &true, &20i128, &second);
+        assert!(client.get_challenge(&1u64).victim == second);
+
+        client.resolve_by_arbiter(&1u64, &false, &0i128, &Address::generate(&env));
+        assert!(client.get_challenge(&1u64).victim == second);
+    }
+
+    // ---- The harm ceiling: no settlement may be made to overflow ----------
+
+    /// The largest harm an arbiter may state: 10^24 stroops, 10^17 USDC.
+    const CEILING: i128 = 1_000_000_000_000_000_000_000_000;
+
+    /// One stroop above the ceiling is refused where it enters, so it can
+    /// never reach a settlement that would have to multiply it.
+    #[test]
+    #[should_panic(expected = "harm_too_large")]
+    fn test_arbiter_harm_above_the_ceiling_is_refused() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, contract_id) = init_client(&env);
+        seed_pending(&env, &contract_id);
+        client.resolve_by_arbiter(&1u64, &true, &(CEILING + 1), &Address::generate(&env));
+    }
+
+    /// Stubs for a full fraud settlement, in their own module for the same
+    /// one-name-per-module reason as `reserve_stubs`.
+    mod settle_stubs {
+        use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+        #[contracttype]
+        enum Key {
+            Freeze,
+        }
+
+        /// Registry: records the freeze, accepts `invalidate`.
+        #[contract]
+        pub struct SettleRegistryStub;
+
+        #[contractimpl]
+        impl SettleRegistryStub {
+            pub fn set_claim_freeze(env: Env, _cert_id: u64, until: u64) {
+                env.storage().instance().set(&Key::Freeze, &until);
+            }
+            pub fn get_claim_freeze(env: Env, _cert_id: u64) -> u64 {
+                env.storage().instance().get(&Key::Freeze).unwrap_or(0)
+            }
+            pub fn invalidate(_env: Env, _cert_id: u64) {}
+        }
+
+        /// A reserve vault holding the ceiling itself for the certificate, so
+        /// the victim pot is as large as a capped harm can make it.
+        #[contract]
+        pub struct RichVaultStub;
+
+        #[contractimpl]
+        impl RichVaultStub {
+            pub fn get_balance(_env: Env, _cert_id: u64) -> i128 {
+                super::CEILING
+            }
+            pub fn pay_from_reserve(_env: Env, _cert_id: u64, _to: Address, _amount: i128) {}
+        }
+
+        /// Auditor staking with no allocation behind the certificate.
+        #[contract]
+        pub struct IdleStakingStub;
+
+        #[contractimpl]
+        impl IdleStakingStub {
+            pub fn get_allocation(_env: Env, _cert_id: u64) -> i128 {
+                0
+            }
+            pub fn slash_allocation(_env: Env, _cert_id: u64, _treasury: Address, _amount: i128) {}
+            pub fn retire_allocation(_env: Env, _cert_id: u64) {}
+        }
+    }
+
+    /// Several claims, each upheld at the ceiling, against a reserve that
+    /// holds the ceiling: the fraud waterfall runs to completion without an
+    /// arithmetic panic, and the settlement lifts the freeze.
+    #[test]
+    fn test_a_window_at_the_harm_ceiling_settles() {
+        use settle_stubs::{
+            IdleStakingStub, RichVaultStub, SettleRegistryStub, SettleRegistryStubClient,
+        };
+        const CLAIMS: u64 = 3;
+        const STAKE: i128 = 100_0000000;
+        assert_eq!(CEILING, MAX_HARM);
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let registry = env.register(SettleRegistryStub, ());
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        let contract_id = env.register(ChallengeManager, ());
+        let client = ChallengeManagerClient::new(&env, &contract_id);
+        client.initialize(
+            &registry,
+            &env.register(IdleStakingStub, ()),
+            &env.register(RichVaultStub, ()),
+            &Address::generate(&env),
+            &token,
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &STAKE,
+        );
+
+        // The bonds the claims posted, held by the ChallengeManager.
+        token::StellarAssetClient::new(&env, &token).mint(&contract_id, &(STAKE * CLAIMS as i128));
+        env.as_contract(&contract_id, || {
+            let mut claims = Vec::new(&env);
+            for id in 1..=CLAIMS {
+                env.storage().persistent().set(
+                    &DataKey::Challenge(id),
+                    &Challenge {
+                        challenger: Address::generate(&env),
+                        cert_id: 1,
+                        proof_type: ProofType::FakeSignature,
+                        victim: Address::generate(&env),
+                        stake: STAKE,
+                        verdict: Verdict::Pending,
+                        filed_at: 0,
+                        proven: false,
+                        harm: 0,
+                        adjudicated: false,
+                        arbitrated: false,
+                    },
+                );
+                claims.push_back(id);
+            }
+            env.storage().persistent().set(
+                &DataKey::Window(1u64),
+                &ClaimWindow {
+                    cert_id: 1,
+                    opened_at: 0,
+                    closes_at: CLAIM_WINDOW_SECONDS,
+                    claims,
+                },
+            );
+            env.storage()
+                .instance()
+                .set(&DataKey::BondsHeld, &(STAKE * CLAIMS as i128));
+        });
+
+        for id in 1..=CLAIMS {
+            client.resolve_by_arbiter(&id, &true, &CEILING, &Address::generate(&env));
+        }
+        let freeze = SettleRegistryStubClient::new(&env, &registry);
+        assert_eq!(freeze.get_claim_freeze(&1u64), u64::MAX);
+
+        env.ledger().set_timestamp(CLAIM_WINDOW_SECONDS);
+        client.close_window(&1u64);
+
+        assert_eq!(freeze.get_claim_freeze(&1u64), 0);
+        assert!(client.is_settled(&1u64));
+        for id in 1..=CLAIMS {
+            assert!(client.get_challenge(&id).verdict == Verdict::ChallengeWins);
+        }
+        assert_eq!(client.get_bonds_held(), 0);
     }
 
     /// The window is 72 hours of ledger time, and it is published so a client
