@@ -300,6 +300,11 @@ impl AuditorStaking {
         Self::bump_instance(&env);
         Self::bump(&env, &DataKey::Allocation(cert_id));
         Self::bump(&env, &DataKey::AllocationAuditor(cert_id));
+        // The allocation survives the slash, so the snapshot the eventual
+        // `release_allocation` reads (and `free_allocation` removes) must
+        // keep pace with the rest of it, or the release aborts on the
+        // archived entry. `allocate` wrote it alongside `Allocation`.
+        Self::bump(&env, &DataKey::AllocationUnlockAt(cert_id));
         Self::bump(&env, &DataKey::Allocated(auditor.clone()));
         Self::bump(&env, &DataKey::Stake(auditor));
     }
