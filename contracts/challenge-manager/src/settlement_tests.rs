@@ -318,6 +318,12 @@ impl World<'_> {
     /// Seed claims straight into the open window of certificate 1, with their
     /// bonds held by the ChallengeManager. Ids are `first_id..`.
     pub fn seed(&self, specs: &[Spec]) -> StdVec<Seeded> {
+        self.seed_on(1, specs)
+    }
+
+    /// `seed`, for any certificate id. (The collateral stubs are shared by
+    /// every certificate.)
+    pub fn seed_on(&self, cert: u64, specs: &[Spec]) -> StdVec<Seeded> {
         let env = &self.env;
         let mut out = StdVec::new();
         let first = self.cm.get_challenge_count() + 1;
@@ -326,9 +332,9 @@ impl World<'_> {
             let mut w: ClaimWindow = env
                 .storage()
                 .persistent()
-                .get(&DataKey::Window(1u64))
+                .get(&DataKey::Window(cert))
                 .unwrap_or(ClaimWindow {
-                    cert_id: 1,
+                    cert_id: cert,
                     opened_at: 0,
                     closes_at: CLAIM_WINDOW_SECONDS,
                     claims: Vec::new(env),
@@ -341,7 +347,7 @@ impl World<'_> {
                     &DataKey::Challenge(id),
                     &Challenge {
                         challenger: challenger.clone(),
-                        cert_id: 1,
+                        cert_id: cert,
                         proof_type: s.proof.clone(),
                         victim: victim.clone(),
                         stake: STAKE,
@@ -360,7 +366,7 @@ impl World<'_> {
                     victim,
                 });
             }
-            env.storage().persistent().set(&DataKey::Window(1u64), &w);
+            env.storage().persistent().set(&DataKey::Window(cert), &w);
             let held: i128 = env
                 .storage()
                 .instance()
@@ -774,14 +780,15 @@ fn predicate_false() -> Spec {
     }
 }
 
-/// An early close over 3 × STEP + 1 rejected claims runs in steps too. Once
-/// it has started nothing may join the window and the arbiter may not rule on
+/// An early close over the largest window it accepts (STEP claims, all
+/// already wrong) still runs in steps: scan, price, pay, finish. Once it has
+/// started nothing may join the window and the arbiter may not rule on
 /// anything in it, and at the end every bond is forfeited, the certificate
 /// lives and the freeze lifts.
 #[test]
-fn test_an_early_close_of_a_large_window_runs_in_steps() {
+fn test_an_early_close_runs_in_steps() {
     let w = World::new(0, 1_000, 1_000, None);
-    let specs: StdVec<Spec> = (0..(3 * STEP + 1))
+    let specs: StdVec<Spec> = (0..STEP)
         .map(|i| {
             if i % 2 == 0 {
                 ruled_false()
@@ -827,31 +834,49 @@ fn test_an_early_close_of_a_large_window_runs_in_steps() {
     assert_eq!(w.cm.get_bounty_pool(), STAKE * specs.len() as i128);
 }
 
-/// A live claim found in a later step of an early close abandons the early
-/// close: no money moves, no verdict changes, and the window is open to the
-/// arbiter and to new claims again.
+/// A window larger than one scanning step cannot be closed early: the
+/// live-claim check must be complete inside the arbiter's own call. Here the
+/// live claim sits at index STEP, past what one step reads. The early close
+/// is refused, nothing is recorded, and the window goes on accepting claims
+/// and rulings; it settles normally from `closes_at`.
 #[test]
-fn test_an_early_close_that_meets_a_live_claim_late_is_abandoned() {
+fn test_an_early_close_of_a_window_larger_than_one_step_is_refused() {
     let w = World::new(0, 1_000, 1_000, None);
-    let mut specs: StdVec<Spec> = (0..(3 * STEP + 1)).map(|_| ruled_false()).collect();
-    // Met by the third scanning call.
-    let live = 2 * STEP as usize + 1;
+    let mut specs: StdVec<Spec> = (0..=STEP).map(|_| ruled_false()).collect();
+    let live = STEP as usize;
     specs[live] = unruled();
     let seeded = w.seed(&specs);
     let key = seeded[0].id;
-    let cm_before = w.balance(&w.cm_id);
 
-    w.cm.close_window_early(&key);
-    w.cm.close_window_early(&key);
-    w.cm.close_window_early(&key);
+    let err = w.cm.try_close_window_early(&key);
+    assert!(err.is_err());
 
-    assert_eq!(w.cm.window_closes_at(&1u64), CLAIM_WINDOW_SECONDS);
-    assert_eq!(w.balance(&w.cm_id), cm_before);
-    for s in &seeded {
-        assert!(w.cm.get_challenge(&s.id).verdict == Verdict::Pending);
-    }
-    // The arbiter can rule again: the window is no longer being settled.
+    // Nothing started: claims and rulings still go through.
     w.cm.resolve_by_arbiter(&seeded[live].id, &false, &0i128, &w.arbiter);
+    let joiner = Address::generate(&w.env);
+    BlockTokenClient::new(&w.env, &w.token).mint(&joiner, &STAKE);
+    w.cm.challenge(
+        &joiner,
+        &1u64,
+        &ProofType::FakeSignature,
+        &Address::generate(&w.env),
+        &STAKE,
+    );
+    assert_eq!(
+        w.cm.get_window(&1u64).unwrap().claims.len(),
+        specs.len() as u32 + 1
+    );
+    // ...and the refusal is the size rule, even now that no claim is live.
+    assert!(w.cm.try_close_window_early(&key).is_err());
+}
+
+#[test]
+#[should_panic(expected = "window_too_large_to_close_early")]
+fn test_the_early_close_size_refusal_is_named() {
+    let w = World::new(0, 1_000, 1_000, None);
+    let specs: StdVec<Spec> = (0..=STEP).map(|_| ruled_false()).collect();
+    let seeded = w.seed(&specs);
+    w.cm.close_window_early(&seeded[0].id);
 }
 
 /// A one-claim window and a half-step window both take four calls: scan,
@@ -1111,4 +1136,52 @@ fn test_opener_forfeits_and_joiner_does_not_in_one_window() {
     assert_eq!(w.cm.get_bounty_pool(), 0);
     assert_eq!(w.cm.get_bonds_held(), 0);
     assert_eq!(w.balance(&w.cm_id), 3 * STAKE + STAKE);
+}
+
+// ---- Interleaved settlements price their bounties from exact counters ------
+
+fn hygiene_pair() -> StdVec<Spec> {
+    std::vec![ruled_false(), upheld(0)]
+}
+
+/// Two certificates' hygiene windows, each funding its own bounty from its own
+/// forfeited bond. Settling them interleaved — A's price between B's scan and
+/// B's price, and so on — gives exactly the bounties and credits of settling A
+/// fully and then B.
+#[test]
+fn test_interleaved_settlements_price_the_same_bounties() {
+    let sequential = World::new(0, 1_000, 1_000, None);
+    let sa = sequential.seed_on(1, &hygiene_pair());
+    let sb = sequential.seed_on(2, &hygiene_pair());
+    sequential.env.ledger().set_timestamp(CLAIM_WINDOW_SECONDS);
+    for _ in 0..4 {
+        sequential.cm.close_window(&1u64);
+    }
+    for _ in 0..4 {
+        sequential.cm.close_window(&2u64);
+    }
+
+    let interleaved = World::new(0, 1_000, 1_000, None);
+    let ia = interleaved.seed_on(1, &hygiene_pair());
+    let ib = interleaved.seed_on(2, &hygiene_pair());
+    interleaved.env.ledger().set_timestamp(CLAIM_WINDOW_SECONDS);
+    for _ in 0..4 {
+        interleaved.cm.close_window(&1u64);
+        interleaved.cm.close_window(&2u64);
+    }
+
+    for (seq, int) in [(&sa, &ia), (&sb, &ib)] {
+        for (a, b) in seq.iter().zip(int.iter()) {
+            assert_eq!(
+                sequential.cm.payout_of(&a.challenger),
+                interleaved.cm.payout_of(&b.challenger)
+            );
+        }
+    }
+    // Each window's admitted claim gets its own bond and the other claim's
+    // forfeited bond as bounty.
+    assert_eq!(interleaved.cm.payout_of(&ib[1].challenger), 2 * STAKE);
+    assert_eq!(interleaved.cm.payout_of(&ia[1].challenger), 2 * STAKE);
+    assert_eq!(interleaved.cm.get_bonds_held(), 0);
+    assert_eq!(interleaved.cm.get_bounty_pool(), 0);
 }

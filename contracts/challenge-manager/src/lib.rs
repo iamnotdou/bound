@@ -1171,16 +1171,17 @@ impl ChallengeManager {
     ///
     /// ## In steps, like every settlement
     ///
-    /// The live-claim check reads every claim, so it runs inside the batched
-    /// settlement's first pass rather than up front. A live claim met in the
-    /// FIRST call panics `live_claim_remains`, as before, and nothing is
-    /// recorded. One met in a LATER call abandons the early close instead: the
-    /// progress entry is deleted, nothing has moved and no verdict has been
-    /// written (the first pass only reads), and the window is exactly as it
-    /// was. While an early close is under way nothing may join the window and
-    /// the arbiter may not rule in it (`settlement_in_progress`), so the claims
-    /// it checked cannot change under it. Once started it may be continued by
-    /// this call (any key) or by `close_window`, by anyone.
+    /// The live-claim check runs inside the batched settlement's scan, which
+    /// reads at most `SETTLE_STEP_CLAIMS` claims per call. So an early close is
+    /// refused outright (`window_too_large_to_close_early`) for a window
+    /// holding more claims than that: the arbiter's own call then always scans
+    /// the whole window, and a live claim anywhere in it panics
+    /// `live_claim_remains` with nothing recorded. A larger window settles
+    /// normally from `closes_at`. While an early close is under way nothing
+    /// may join the window and the arbiter may not rule in it
+    /// (`settlement_in_progress`), so the claims it checked cannot change
+    /// under it. Once started it may be continued by this call (any key) or by
+    /// `close_window`, by anyone.
     ///
     /// ## Authority
     ///
@@ -1233,6 +1234,15 @@ impl ChallengeManager {
             // Already closable on its own schedule; `close_window` is the call.
             panic!("claim_window_closed");
         }
+        // The live-claim check must be complete inside this call: the scan
+        // that runs it reads at most `SETTLE_STEP_CLAIMS` claims per call, and
+        // an early close that started on a partial check would shut honest
+        // claimants out (`settlement_in_progress`) until somebody else's call
+        // reached the live claim. A window this large settles normally, from
+        // `closes_at`.
+        if w.claims.len() > SETTLE_STEP_CLAIMS {
+            panic!("window_too_large_to_close_early");
+        }
 
         Self::settle_step(&env, ch.cert_id, &w, Settlement::start(true), true);
     }
@@ -1271,9 +1281,12 @@ impl ChallengeManager {
     /// is false.
     ///
     /// WHAT IS OBSERVABLE BETWEEN CALLS. During the scan, nothing: no state
-    /// but the progress entry changes. After `price`, the slash has left the
-    /// auditor's allocation and the forfeited premium its vault, both held by
-    /// this contract (`PayoutsHeld`); no claim has changed. During the pay
+    /// but the progress entry changes. After `price`, the reserve draw, the
+    /// slash and the forfeited premium are held by this contract
+    /// (`PayoutsHeld`), and this window's forfeited bonds have left
+    /// `BondsHeld` for the bounty pool; no claim record has changed yet, but
+    /// `get_bonds_held` and `get_bounty_pool` already read as after the
+    /// settlement. During the pay
     /// pass, the claims already visited carry their final verdicts and have
     /// been paid; the rest are still `Pending`. Between the last paying call
     /// and `finish`, every claim is final but the window still reads as open. Every pot was sized before the first payment, so the order
@@ -1295,8 +1308,14 @@ impl ChallengeManager {
                     if first {
                         panic!("live_claim_remains");
                     }
-                    // Abandon the early close. Pass 1 has moved nothing and
-                    // written nothing but the progress entry.
+                    // Unreachable: an early close is only started on a window
+                    // the first call scans completely, and the window cannot
+                    // grow or change while it is settling. Kept as a defence
+                    // that fails safe — it abandons the early close and
+                    // leaves the window exactly as it was (the scan moves
+                    // nothing and writes nothing but the progress entry) —
+                    // rather than a panic, which here would wedge the
+                    // settlement with the certificate frozen.
                     env.storage()
                         .persistent()
                         .remove(&DataKey::Settling(cert_id));
@@ -1453,7 +1472,8 @@ impl ChallengeManager {
     /// since `price`.
     fn pay_claim(env: &Env, id: u64, ch: &Challenge, s: &mut Settlement, opened: bool) {
         match Self::classify(env, ch, s, opened) {
-            Verdict::ChallengeFails => Self::reject(env, id),
+            // The bond was already released into the free pool by `price`.
+            Verdict::ChallengeFails => Self::record(env, id, ch, Verdict::ChallengeFails),
             Verdict::Unadjudicated => {
                 Self::return_bond(env, ch);
                 Self::record(env, id, ch, Verdict::Unadjudicated);
@@ -1771,7 +1791,9 @@ impl ChallengeManager {
         }
     }
 
-    /// Wrong at filing, or ruled false by the arbiter: the bond is forfeited.
+    /// A claim rejected on the spot in `challenge` (false at filing, no window
+    /// open): the bond is forfeited. (Inside a settlement the same release
+    /// happens for the whole window at once, in `price`.)
     /// It stays in the contract and stops being owed back, which is what makes
     /// it available as hygiene bounty for a genuine challenge (including one
     /// admitted in the same window).
@@ -2086,6 +2108,14 @@ impl ChallengeManager {
     /// pots, which divide by `arbitrated_harm`. Nothing reads the order the
     /// claims were filed in.
     fn price(env: &Env, cert_id: u64, s: &mut Settlement) {
+        // This window's forfeited bonds stop being owed back now, not one by
+        // one as the pay pass reaches them, so that between steps the global
+        // counters are exact: another certificate's settlement pricing its
+        // bounty in between sees these bonds as the free pool they now are,
+        // not as bonds still held. The pay pass only records the verdicts.
+        if s.rejected_stake > 0 {
+            Self::release_bond_liability(env, s.rejected_stake);
+        }
         if s.admitted == 0 {
             return;
         }
@@ -2417,9 +2447,8 @@ impl ChallengeManager {
     /// reserve is off limits by definition here, and paying it out of the
     /// stake would hand a challenger a slice of the auditor's money, which is
     /// the thing rule 3 exists to forbid. If the pool is short, the bounty is
-    /// whatever the pool holds, including nothing. The pool counts the bonds
-    /// this window itself forfeits (`rejected_stake`), although pass 2 has not
-    /// yet released them, exactly as if the rejections had already run.
+    /// whatever the pool holds, including nothing. The pool includes the bonds
+    /// this window itself forfeits: `price` released them before calling this.
     ///
     /// ONE flat bounty for the window, split EQUALLY, not one bounty each.
     /// Its job is to pay for the gas of killing a dead certificate, and that
@@ -2431,7 +2460,7 @@ impl ChallengeManager {
     /// of an unequal division stays in the pool. The shares are reserved in
     /// `PayoutsHeld` until pass 2 credits them.
     fn price_hygiene(env: &Env, s: &mut Settlement) {
-        let pool = Self::free_balance(env, s.rejected_stake);
+        let pool = Self::bounty_pool(env);
         let bounty = if HYGIENE_BOUNTY < pool {
             HYGIENE_BOUNTY
         } else {
@@ -2534,17 +2563,12 @@ impl ChallengeManager {
             .unwrap_or(0)
     }
 
-    fn bounty_pool(env: &Env) -> i128 {
-        Self::free_balance(env, 0)
-    }
-
     /// What this contract holds beyond the bonds it still owes back and the
-    /// settlement payouts it is holding, as if `released` more of the bonds
-    /// had already been forfeited.
-    fn free_balance(env: &Env, released: i128) -> i128 {
+    /// settlement payouts it is holding.
+    fn bounty_pool(env: &Env) -> i128 {
         let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
         let held = token::Client::new(env, &token_addr).balance(&env.current_contract_address());
-        let owed = Self::bonds_held(env) - released + Self::payouts_held(env);
+        let owed = Self::bonds_held(env) + Self::payouts_held(env);
         if held > owed {
             held - owed
         } else {
