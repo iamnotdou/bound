@@ -2,7 +2,7 @@ import { defineConfig } from "tsup";
 
 // The six generated binding packages. They are reached by relative path
 // (`../../../bindings/<name>/src`) because two of them are named `registry` and
-// `usdc`, which are real and unrelated packages on npm — see AGENTS.md.
+// `usdc`, which are real and unrelated packages on npm.
 //
 // Nothing ever builds `bindings/*/dist`, so a plain `tsc` would emit those same
 // relative specifiers into dist/ and the published tarball would import files
