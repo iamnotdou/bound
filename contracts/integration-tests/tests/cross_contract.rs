@@ -551,6 +551,11 @@ impl BoundWorld {
         ] {
             self.collect(who);
         }
+        // The PremiumVault credits the treasury's share of a forfeit or
+        // termination rather than pushing it; collect that too.
+        if self.premium().treasury_owed() > 0 {
+            self.premium().withdraw_treasury();
+        }
     }
 
     fn verdict_of(&self, challenge_id: u64) -> CmVerdict {
