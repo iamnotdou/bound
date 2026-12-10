@@ -55,8 +55,10 @@ const TRANSIENT =
   /connection reset|connect error|timed out|timeout|temporarily|503|502|429|reset by peer|broken pipe/i;
 
 // `capture` is kept for call-site clarity; stdout is always returned.
-function stellar(args: string[], _capture: boolean): string {
-  const maxAttempts = 4;
+// `retry: false` makes a transient failure throw like any other, for callers
+// that must check on-chain state before trying again.
+function stellar(args: string[], _capture: boolean, retry = true): string {
+  const maxAttempts = retry ? 4 : 1;
   for (let attempt = 1; ; attempt++) {
     const r = spawnSync("stellar", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
 
@@ -80,7 +82,9 @@ function stellar(args: string[], _capture: boolean): string {
     }
 
     if (stderr) process.stderr.write(stderr); // surface the real CLI error
-    throw new Error(`stellar ${args.slice(0, 3).join(" ")} … failed (exit ${r.status})`);
+    const err = new Error(`stellar ${args.slice(0, 3).join(" ")} … failed (exit ${r.status})`);
+    (err as Error & { transient?: boolean }).transient = TRANSIENT.test(combined);
+    throw err;
   }
 }
 
@@ -93,7 +97,7 @@ function stellar(args: string[], _capture: boolean): string {
  * signature. So the address is known before the contract exists, and nobody
  * else can put a contract there.
  */
-export function contractIdFor(saltHex: string, sourceSecret: string): string {
+export function contractIdFor(saltHex: string, deployerAddress: string): string {
   const out = stellar(
     [
       "contract",
@@ -101,8 +105,10 @@ export function contractIdFor(saltHex: string, sourceSecret: string): string {
       "wasm",
       "--salt",
       saltHex,
+      // The id needs only the deployer's public address; passing the G... key
+      // keeps the secret off the command line.
       "--source-account",
-      sourceSecret,
+      deployerAddress,
       "--network",
       NETWORK,
     ],
@@ -119,11 +125,54 @@ export function contractIdFor(saltHex: string, sourceSecret: string): string {
  *
  * `constructorArgs` go after `--`, as `--arg_name value` pairs, exactly like
  * `invoke`'s. With a `salt`, the id is the one `contractIdFor` predicted.
+ *
+ * A salted deploy is not blindly resent. If the CLI reports a timeout after the
+ * transaction was in fact accepted, resending the same salt would fail on the
+ * contract that now exists there. So after any failure it first checks whether
+ * a contract already sits at `expectedId` and accepts it; only a transient
+ * failure with nothing deployed is retried.
  */
 export function deploy(
   wasmPath: string,
   sourceSecret: string,
-  opts: { salt?: string; constructorArgs?: string[] } = {},
+  opts: { salt?: string; constructorArgs?: string[]; expectedId?: string } = {},
+): string {
+  if (opts.salt && opts.expectedId) {
+    const expectedId = opts.expectedId;
+    const maxAttempts = 4;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return deployOnce(wasmPath, sourceSecret, opts, false);
+      } catch (err) {
+        if (contractExists(expectedId)) {
+          console.warn(`  ✓ ${expectedId} exists on-chain; the deploy landed despite the error`);
+          return expectedId;
+        }
+        const transient = (err as Error & { transient?: boolean }).transient;
+        if (!transient || attempt >= maxAttempts) throw err;
+        console.warn(`  ↻ retrying deploy (${attempt}/${maxAttempts - 1}) — nothing deployed yet…`);
+        sleepMs(1500 * attempt);
+      }
+    }
+  }
+  return deployOnce(wasmPath, sourceSecret, opts, true);
+}
+
+/** Whether a contract instance exists at `contractId` on the current network. */
+function contractExists(contractId: string): boolean {
+  try {
+    stellar(["contract", "fetch", "--id", contractId, "--network", NETWORK], true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function deployOnce(
+  wasmPath: string,
+  sourceSecret: string,
+  opts: { salt?: string; constructorArgs?: string[] },
+  retry: boolean,
 ): string {
   const out = stellar(
     [
@@ -139,6 +188,7 @@ export function deploy(
       ...(opts.constructorArgs ? ["--", ...opts.constructorArgs] : []),
     ],
     true,
+    retry,
   );
   const m = out.match(/C[A-Z2-7]{55}/);
   if (!m) throw new Error(`could not parse contract id from deploy output:\n${out}`);
