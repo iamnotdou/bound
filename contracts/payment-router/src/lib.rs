@@ -39,8 +39,8 @@
 //! storage to begin with.
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, token, Address, Env, IntoVal, String,
-    Symbol, Vec,
+    contract, contractimpl, contracttype, symbol_short, token, Address, Env, IntoVal, Map, String,
+    Symbol, TryFromVal, Val, Vec,
 };
 
 /// Matches the Stellar USDC asset contract, which this token wraps 1:1.
@@ -94,6 +94,18 @@ pub struct PostExpiry {
     /// When the first post-expiry payment settled — the timestamp a grace window
     /// is measured against.
     pub first_at: u64,
+}
+
+/// The Registry's `CertStatus`, mirrored so `enroll` can decode the `status`
+/// field of `get_certificate`. Contract values encode an enum by variant name,
+/// so these names must match the Registry's. `export = false` keeps it out of
+/// this contract's spec: it is not part of the router's ABI.
+#[contracttype(export = false)]
+#[derive(Clone, Debug, PartialEq)]
+enum RegistryCertStatus {
+    Pending,
+    Verified,
+    Invalid,
 }
 
 #[contracttype]
@@ -190,6 +202,17 @@ impl PaymentRouter {
     ///
     /// The operator address is read live from the Registry, so authority follows
     /// the certificate rather than a local admin field.
+    ///
+    /// **Only the certificate's own agent can be enrolled, and only on a
+    /// certificate that is neither invalid nor expired.** Without the agent
+    /// check, an operator could enroll any second address it controls and
+    /// route through it, and the counter would stop being the named agent's
+    /// conduct (`not_cert_agent`). An Invalid certificate has nothing left to
+    /// meter (`cert_invalid`), and enrolling after `expires_at` would book every
+    /// payment as post-expiry from the first one (`cert_expired`; strict `>`,
+    /// as in the meter). A Pending certificate is accepted on purpose: neither
+    /// the SDK's `enrollAgent` nor the MCP `enroll_agent` tool orders
+    /// enrollment after `attest`, and metering before attestation only records.
     pub fn enroll(env: Env, agent: Address, cert_id: u64, float_cap: i128) {
         agent.require_auth();
 
@@ -212,7 +235,16 @@ impl PaymentRouter {
             panic!("already_enrolled");
         }
 
+        if Self::cert_agent(&env, cert_id) != agent {
+            panic!("not_cert_agent");
+        }
+        if Self::cert_status(&env, cert_id) == RegistryCertStatus::Invalid {
+            panic!("cert_invalid");
+        }
         let expires_at = Self::cert_expires_at(&env, cert_id);
+        if env.ledger().timestamp() > expires_at {
+            panic!("cert_expired");
+        }
         env.storage().persistent().set(
             &DataKey::Enrolled(agent.clone()),
             &Enrollment {
@@ -237,7 +269,8 @@ impl PaymentRouter {
         // The enrollment and the certificate config are what make an agent
         // tracked. If the enrollment archived, `is_tracked` would abort rather
         // than answer; if either did, so would the meter, the kill switch and
-        // the float cap.
+        // the float cap. This bump starts their lifetime; every path that
+        // routes value for a tracked address extends it again (`tracked`).
         Self::bump_instance(&env);
         Self::bump(&env, &DataKey::Enrolled(agent.clone()));
         Self::bump(&env, &DataKey::Cert(cert_id));
@@ -426,7 +459,7 @@ impl PaymentRouter {
         // the router keeps no certificate -> agents index. Sweeping one named
         // agent per call is the honest shape; a compromise of two keys is two
         // calls.
-        match Self::enrollment(&env, &agent) {
+        match Self::tracked(&env, &agent) {
             Some(e) if e.cert_id == cert_id => {}
             _ => panic!("agent_not_enrolled"),
         }
@@ -450,7 +483,7 @@ impl PaymentRouter {
         // operator's certificate only if the operator is themselves an enrolled
         // agent somewhere (they normally are not).
         Self::reduce_float(&env, cert_id, amount);
-        if let Some(e) = Self::enrollment(&env, &cfg.operator) {
+        if let Some(e) = Self::tracked(&env, &cfg.operator) {
             Self::raise_float(&env, e.cert_id, amount);
         }
 
@@ -498,7 +531,7 @@ impl PaymentRouter {
         // refused. This bounds what agents deposit; it does not bound an agent's
         // balance, which inbound transfers and pre-enrollment holdings can take
         // past the cap. A halted agent may still deposit.
-        if let Some(e) = Self::enrollment(&env, &from) {
+        if let Some(e) = Self::tracked(&env, &from) {
             let cfg = Self::cert_config(&env, e.cert_id);
             let next = Self::float(env.clone(), e.cert_id)
                 .checked_add(amount)
@@ -536,7 +569,7 @@ impl PaymentRouter {
 
         Self::debit(&env, &to, amount);
         Self::set_supply(&env, Self::supply_of(&env) - amount);
-        if let Some(e) = Self::enrollment(&env, &to) {
+        if let Some(e) = Self::tracked(&env, &to) {
             Self::reduce_float(&env, e.cert_id, amount);
         }
 
@@ -665,11 +698,11 @@ impl PaymentRouter {
         // The meter. Only a tracked payer moves the counter: an untracked
         // address is not under any certificate's covenant, so its flow is not
         // that certificate's evidence.
-        if let Some(e) = Self::enrollment(env, from) {
+        if let Some(e) = Self::tracked(env, from) {
             Self::meter(env, &e, to, amount);
             Self::reduce_float(env, e.cert_id, amount);
         }
-        if let Some(e) = Self::enrollment(env, to) {
+        if let Some(e) = Self::tracked(env, to) {
             // Value arriving at a tracked agent is float the router now holds
             // for that certificate. It is counted, but not cap-checked: refusing
             // an inbound payment would make an honest agent unable to be paid,
@@ -729,7 +762,7 @@ impl PaymentRouter {
         Self::reject_if_halted(env, from);
         Self::debit(env, from, amount);
         Self::set_supply(env, Self::supply_of(env) - amount);
-        if let Some(e) = Self::enrollment(env, from) {
+        if let Some(e) = Self::tracked(env, from) {
             Self::reduce_float(env, e.cert_id, amount);
         }
         env.events()
@@ -818,6 +851,20 @@ impl PaymentRouter {
             .get(&DataKey::Enrolled(agent.clone()))
     }
 
+    /// `enrollment`, for the paths that route value: when `who` is tracked, it
+    /// also extends the enrollment and its certificate config. Those two entries
+    /// are read on every routed payment, so an agent that keeps paying (or being
+    /// paid) keeps them alive; otherwise they would archive about 120 days after
+    /// `enroll` and every later transfer would abort. Views use `enrollment`
+    /// and do not pay rent. TTL extension is a host storage operation, not a
+    /// sub-invocation, and emits no event, so the x402 hot path stays flat.
+    fn tracked(env: &Env, who: &Address) -> Option<Enrollment> {
+        let e = Self::enrollment(env, who)?;
+        Self::bump(env, &DataKey::Enrolled(who.clone()));
+        Self::bump(env, &DataKey::Cert(e.cert_id));
+        Some(e)
+    }
+
     fn cert_config(env: &Env, cert_id: u64) -> CertConfig {
         env.storage()
             .persistent()
@@ -903,6 +950,31 @@ impl PaymentRouter {
             &Symbol::new(env, "get_cert_operator"),
             Vec::from_array(env, [cert_id.into_val(env)]),
         )
+    }
+
+    fn cert_agent(env: &Env, cert_id: u64) -> Address {
+        env.invoke_contract(
+            &Self::registry(env),
+            &Symbol::new(env, "get_cert_agent"),
+            Vec::from_array(env, [cert_id.into_val(env)]),
+        )
+    }
+
+    /// The certificate's status, read out of `get_certificate`. The Registry
+    /// has no status-only view that distinguishes Pending from Invalid, so the
+    /// certificate is decoded as a map and only `status` is looked up, by name.
+    /// That keeps the router independent of the Certificate's other fields.
+    fn cert_status(env: &Env, cert_id: u64) -> RegistryCertStatus {
+        let cert: Map<Symbol, Val> = env.invoke_contract(
+            &Self::registry(env),
+            &Symbol::new(env, "get_certificate"),
+            Vec::from_array(env, [cert_id.into_val(env)]),
+        );
+        let status = cert
+            .get(Symbol::new(env, "status"))
+            .expect("cert_status_missing");
+        RegistryCertStatus::try_from_val(env, &status)
+            .unwrap_or_else(|_| panic!("cert_status_unknown"))
     }
 
     fn cert_expires_at(env: &Env, cert_id: u64) -> u64 {
