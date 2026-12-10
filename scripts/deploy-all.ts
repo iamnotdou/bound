@@ -122,7 +122,7 @@ function main() {
     Object.keys(WASM).map((name) => [name, randomBytes(32).toString("hex")]),
   ) as Record<keyof typeof WASM, string>;
   const addr = Object.fromEntries(
-    Object.entries(salt).map(([name, s]) => [name, contractIdFor(s, operatorSecret)]),
+    Object.entries(salt).map(([name, s]) => [name, contractIdFor(s, operatorAddr)]),
   ) as Record<keyof typeof WASM, string>;
   for (const [name, id] of Object.entries(addr)) console.log(`  ${name.padEnd(18)} ${id}`);
 
@@ -222,6 +222,7 @@ function main() {
     const id = deploy(wasmPath(WASM[name]), operatorSecret, {
       salt: salt[name],
       constructorArgs: constructorArgs[name],
+      expectedId: addr[name],
     });
     // Every other contract was constructed pointing at the predicted address,
     // so a mismatch would leave the deployment wired to nothing. Stop at once.
