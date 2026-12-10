@@ -1,4 +1,4 @@
-// Generate + fund the 5 demo accounts, then deploy a self-mintable test USDC
+// Generate + fund the demo accounts, then deploy a self-mintable test USDC
 // and seed every account with it.
 //
 //   pnpm setup   (→ ts-node --project scripts/tsconfig.json scripts/setup-accounts.ts)
@@ -17,7 +17,19 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { readEnv, writeEnvValues, deployAssetSac, changeTrust, mint, usdc } from "./lib";
 
-const ROLES = ["OPERATOR", "AGENT", "AUDITOR", "CHALLENGER", "COUNTERPARTY"] as const;
+// ARBITER and TREASURY are their own accounts, never the operator's: the
+// arbiter names the victims who can receive an auditor's slash, and the
+// treasury receives the rest, so neither may be a party to the certificates
+// they settle. `pnpm deploy` refuses a configuration where they coincide.
+const ROLES = [
+  "OPERATOR",
+  "AGENT",
+  "AUDITOR",
+  "CHALLENGER",
+  "COUNTERPARTY",
+  "ARBITER",
+  "TREASURY",
+] as const;
 const ISSUER_ROLE = "OPERATOR";
 const MINT_AMOUNT = usdc(100_000); // $100k each — plenty for any demo scenario
 const FRIENDBOT = "https://friendbot.stellar.org";

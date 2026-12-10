@@ -85,14 +85,29 @@ function main() {
   const operatorSecret = env.OPERATOR_SECRET;
   const operatorAddr = env.OPERATOR_ADDRESS;
   const usdcAddr = env.USDC_ADDRESS;
+  const arbiterSecret = env.ARBITER_SECRET;
+  const arbiterAddr = env.ARBITER_ADDRESS;
+  const treasuryAddr = env.TREASURY_ADDRESS;
 
   for (const [k, v] of Object.entries({
     OPERATOR_SECRET: operatorSecret,
     OPERATOR_ADDRESS: operatorAddr,
     USDC_ADDRESS: usdcAddr,
+    ARBITER_SECRET: arbiterSecret,
+    ARBITER_ADDRESS: arbiterAddr,
+    TREASURY_ADDRESS: treasuryAddr,
   })) {
     if (!v) throw new Error(`missing ${k} in .env.testnet — run \`pnpm setup\` first`);
   }
+
+  // The arbiter names the victims an auditor's slash can be paid to, and the
+  // treasury receives whatever is left. If either were the operator, the
+  // operator could uphold a claim against its own certificate and collect its
+  // auditor's stake. The ChallengeManager itself refuses arbiter == treasury;
+  // independence from the operator can only be checked here.
+  if (arbiterAddr === operatorAddr) throw new Error("ARBITER_ADDRESS must not be the operator");
+  if (treasuryAddr === operatorAddr) throw new Error("TREASURY_ADDRESS must not be the operator");
+  if (arbiterAddr === treasuryAddr) throw new Error("ARBITER_ADDRESS must not be the treasury");
 
   buildWasm();
 
@@ -175,12 +190,12 @@ function main() {
   // --- Phase B: initialize (all addresses known) ---
   // The arbiter now resolves only FakeSignature. InsufficientReserve,
   // BoundExceeded and ExpiredCertificate are all trustless, which is what this
-  // revision is for. For the demo the operator stands in as arbiter.
-  const arbiter = operatorAddr;
-  // Slashed auditor stake goes here and nowhere else — never to the victim or
-  // the challenger, so nobody who can trigger a proof can receive it. There is
-  // no admin, so this address cannot be changed after initialize.
-  const treasury = env.TREASURY_ADDRESS ?? operatorAddr;
+  // revision is for. It is a separate account (checked above), because the
+  // arbiter names the victims who can receive an auditor's slash.
+  const arbiter = arbiterAddr;
+  // Slashed auditor stake that no arbiter-assessed victim is owed goes here.
+  // There is no admin, so this address cannot be changed after initialize.
+  const treasury = treasuryAddr;
 
   console.log("\nInitializing contracts…");
 
@@ -281,7 +296,7 @@ function main() {
   // `router_not_set`, while every contract test still passes. A deployment that
   // skips this looks healthy and is silently missing half its proof surface.
   console.log("  challenge_manager.set_router");
-  invoke(addr.challenge_manager, operatorSecret, "set_router", ["--router", addr.payment_router]);
+  invoke(addr.challenge_manager, arbiterSecret, "set_router", ["--router", addr.payment_router]);
 
   // THE SECOND STEP THAT MUST NOT BE SKIPPED — same trap, different contract.
   //
@@ -294,7 +309,7 @@ function main() {
   // than a panic so that a deployment predating the premium economy can still
   // settle; `challenge_manager.has_premium_vault()` is how you check.
   console.log("  challenge_manager.set_premium_vault");
-  invoke(addr.challenge_manager, operatorSecret, "set_premium_vault", [
+  invoke(addr.challenge_manager, arbiterSecret, "set_premium_vault", [
     "--premium_vault",
     addr.premium_vault,
   ]);
