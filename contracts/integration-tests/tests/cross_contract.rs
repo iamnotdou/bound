@@ -2429,9 +2429,10 @@ fn router_float_cap_accepts_at_the_cap_and_refuses_beyond_it() {
     assert_eq!(w.balance(&w.router), FLOAT_CAP);
 
     // Whatever a thief does with the key, they cannot deposit past the cap.
-    // The cap binds `deposit` only: a transfer *into* the enrolled agent raises
-    // the float with no cap check, so it is not a ceiling on what the router
-    // can hold for this certificate.
+    // The cap binds `deposit` only. A transfer *into* the enrolled agent from
+    // the operator still raises the float with no cap check; payments from
+    // anyone else never count as float at all. So the cap is not a ceiling on
+    // what the agent can hold, only on what the agent can deposit.
     assert_eq!(w.router().float_cap(&cert_id), FLOAT_CAP);
 }
 

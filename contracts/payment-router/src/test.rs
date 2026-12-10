@@ -872,7 +872,8 @@ fn an_active_agents_enrollment_outlives_the_original_ttl() {
 #[test]
 fn an_enrolled_recipients_enrollment_outlives_the_original_ttl() {
     let w = World::new();
-    let payer = w.addr();
+    // The operator funds the agent, so every payment is committed float.
+    let payer = w.operator.clone();
     w.mint(&payer, 100_0000000);
     w.router.deposit(&payer, &10_0000000);
     w.router.enroll(&w.agent, &CERT, &CAP);
@@ -907,7 +908,8 @@ fn views_on_an_unenrolled_certificate_read_zero() {
 // re-arming the thief.
 // ---------------------------------------------------------------------------
 
-/// The whole point: the operator sweeps the agent's balance to themselves and
+/// The whole point: the operator sweeps the float back to themselves (here the
+/// agent's whole balance, since all of it is float) and
 /// the certificate stays halted.
 #[test]
 fn operator_claws_back_the_float_and_routing_stays_halted() {
@@ -1044,4 +1046,103 @@ fn clawback_refuses_an_agent_that_is_not_enrolled_on_this_certificate() {
     // Untracked address holding a router balance: not reachable.
     assert!(w.router.try_clawback(&CERT, &stranger).is_err());
     assert_eq!(w.router.balance(&stranger), 50_0000000);
+}
+
+/// Clawback is capped at the float: what the operator committed and still has
+/// out. A third party's payment to the agent is not float, so it stays with the
+/// agent through a halt and a clawback.
+#[test]
+fn clawback_leaves_a_third_partys_payment_with_the_agent() {
+    let w = World::new();
+    let customer = w.addr();
+    w.enrolled(10_0000000);
+    w.mint(&customer, 100_0000000);
+    w.router.deposit(&customer, &5_0000000);
+    w.router.transfer(&customer, &w.agent, &5_0000000);
+    assert_eq!(w.router.balance(&w.agent), 15_0000000);
+    assert_eq!(w.router.float(&CERT), 10_0000000);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 10_0000000);
+
+    assert_eq!(w.router.balance(&w.agent), 5_0000000);
+    assert_eq!(w.router.balance(&w.operator), 10_0000000);
+    assert_eq!(w.router.float(&CERT), 0);
+    assert_fully_backed(&w);
+}
+
+/// Once the float is spent, nothing is left that the operator committed, so a
+/// clawback moves nothing and emits nothing, exactly like the empty-balance
+/// case. The balance the agent still holds is the third party's.
+#[test]
+fn clawback_with_the_float_exhausted_moves_nothing() {
+    let w = World::new();
+    let customer = w.addr();
+    let payee = w.addr();
+    w.enrolled(10_0000000);
+    w.mint(&customer, 100_0000000);
+    w.router.deposit(&customer, &5_0000000);
+    w.router.transfer(&customer, &w.agent, &5_0000000);
+    w.router.transfer(&w.agent, &payee, &10_0000000);
+    assert_eq!(w.router.float(&CERT), 0);
+    assert_eq!(w.router.balance(&w.agent), 5_0000000);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 0);
+    assert_eq!(
+        w.env.events().all().len(),
+        0,
+        "a zero clawback emits nothing"
+    );
+    assert_eq!(w.router.balance(&w.agent), 5_0000000);
+    assert_eq!(w.router.balance(&w.operator), 0);
+}
+
+/// Value the operator itself pays in to the agent is committed capital, so it
+/// counts as float and comes back on a clawback.
+#[test]
+fn clawback_recovers_float_the_operator_paid_in_by_transfer() {
+    let w = World::new();
+    w.router.enroll(&w.agent, &CERT, &CAP);
+    w.mint(&w.operator, 100_0000000);
+    w.router.deposit(&w.operator, &20_0000000);
+    w.router.transfer(&w.operator, &w.agent, &20_0000000);
+    assert_eq!(w.router.float(&CERT), 20_0000000);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 20_0000000);
+    assert_eq!(w.router.balance(&w.agent), 0);
+    assert_eq!(w.router.balance(&w.operator), 20_0000000);
+}
+
+/// Two agents cannot share one certificate: `enroll` admits only the
+/// Registry's agent for it, so a certificate's float is one agent's float.
+/// Two agents under the same operator therefore sit on two certificates, and a
+/// payment from one to the other is not float on the receiving certificate:
+/// the operator committed it to the other certificate, not this one.
+#[test]
+fn two_agents_cannot_share_a_certificate_and_the_float_stays_per_certificate() {
+    let w = World::new();
+    let agent2 = w.addr();
+    w.enrolled(10_0000000);
+
+    // A second agent on the same certificate is refused outright.
+    assert!(w.router.try_enroll(&agent2, &CERT, &CAP).is_err());
+
+    // On its own certificate, under the same operator, it is accepted.
+    let cert2: u64 = 2;
+    w.mock_registry()
+        .set_cert(&cert2, &w.operator, &agent2, &EXPIRES_AT);
+    w.mint(&agent2, 100_0000000);
+    w.router.enroll(&agent2, &cert2, &CAP);
+    w.router.deposit(&agent2, &5_0000000);
+    w.router.transfer(&agent2, &w.agent, &5_0000000);
+    assert_eq!(w.router.float(&CERT), 10_0000000);
+    assert_eq!(w.router.float(&cert2), 0);
+
+    w.router.halt(&CERT);
+    assert_eq!(w.router.clawback(&CERT, &w.agent), 10_0000000);
+    assert_eq!(w.router.balance(&w.agent), 5_0000000);
+    // The second agent is not this certificate's to sweep.
+    assert!(w.router.try_clawback(&CERT, &agent2).is_err());
 }
