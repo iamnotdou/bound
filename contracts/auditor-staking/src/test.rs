@@ -21,9 +21,32 @@ pub struct MockRegistry;
 impl MockRegistry {
     pub fn set_deadline(env: Env, cert_id: u64, deadline: u64) {
         env.storage().persistent().set(&cert_id, &deadline);
+        // Keep the mock itself alive across the long ledger jumps the TTL test
+        // makes, so only the staking contract's own entries can archive.
+        env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE);
+        env.storage()
+            .persistent()
+            .extend_ttl(&cert_id, KEEP_ALIVE, KEEP_ALIVE);
     }
     pub fn get_cert_settlement_deadline(env: Env, cert_id: u64) -> u64 {
         env.storage().persistent().get(&cert_id).unwrap_or(0)
+    }
+}
+
+/// Far longer than the contract's own 120-day runway, and under the test
+/// host's `max_entry_ttl`.
+const KEEP_ALIVE: u32 = 3_000_000;
+
+/// A token whose `transfer` moves nothing, so a slash can run. A real Stellar
+/// Asset Contract would archive its own entries across the multi-month ledger
+/// jumps the TTL test makes; custody is the integration harness's job.
+#[soroban_sdk::contract]
+pub struct MockToken;
+
+#[soroban_sdk::contractimpl]
+impl MockToken {
+    pub fn transfer(env: Env, _from: Address, _to: Address, _amount: i128) {
+        env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE);
     }
 }
 
@@ -245,4 +268,45 @@ fn test_release_withdraws_free_stake_only() {
     f.client.release(&auditor);
     assert_eq!(f.client.get_stake(&auditor), 600_0000000);
     assert_eq!(f.client.get_allocation(&1u64), 600_0000000);
+}
+
+/// A partial slash leaves the allocation alive and extends the TTL of most of
+/// its entries, so it must extend every entry the eventual `release_allocation`
+/// reads or removes. Otherwise the slashed allocation outlives its own
+/// `AllocationUnlockAt` and the release aborts on the archived entry.
+#[test]
+fn test_a_partial_slash_keeps_the_release_entries_alive() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let cm = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
+    let token = env.register(MockToken, ());
+    let treasury = Address::generate(&env);
+    let client = AuditorStakingClient::new(&env, &env.register(AuditorStaking, ()));
+    client.initialize(&cm, &registry, &token, &100_0000000);
+    let registry = MockRegistryClient::new(&env, &registry);
+    let auditor = Address::generate(&env);
+
+    env.ledger().set_sequence_number(100);
+    // The token is first called at the slash, months from now.
+    env.as_contract(&token, || {
+        env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE)
+    });
+    credit(&env, &client, &auditor, 600_0000000);
+    client.allocate(&auditor, &1u64, &400_0000000, &5_000u64);
+    registry.set_deadline(&1u64, &5_000u64);
+
+    // Late in the allocation's 120-day runway, past the 60-day threshold, so
+    // every bump made here really extends.
+    env.ledger().set_sequence_number(100 + 100 * 17_280);
+    client.slash_allocation(&1u64, &treasury, &100_0000000);
+
+    // Past the attest-time TTL of `AllocationUnlockAt`, well inside the TTL
+    // the slash gave the rest of the allocation.
+    env.ledger().set_sequence_number(100 + 125 * 17_280);
+    env.ledger().set_timestamp(5_000);
+    client.release_allocation(&1u64);
+    assert_eq!(client.get_allocation(&1u64), 0);
+    assert_eq!(client.get_allocated(&auditor), 0);
+    assert_eq!(client.get_stake(&auditor), 500_0000000);
 }

@@ -24,11 +24,11 @@ pub enum DataKey {
     // never draw down B.
     Balance(u64),
     Locked(u64),
-    /// Snapshot, rewritten by every deposit, of the ledger time at which this
-    /// certificate's reserve may be reclaimed by its operator: the Registry's
-    /// *settlement deadline* at that deposit (`expires_at +
+    /// Snapshot of the ledger time at which this certificate's reserve may be
+    /// reclaimed by its operator: the latest *settlement deadline* the
+    /// Registry reported at any deposit (`expires_at +
     /// CHALLENGE_WINDOW_SECONDS`, or a claim freeze then in force if that is
-    /// later), not its expiry.
+    /// later), not its expiry. Each deposit can only move it later.
     /// `release_to_operator` treats it as a floor and also reads the live
     /// deadline, so the later of the two applies. A proof about
     /// post-expiry activity only becomes provable after expiry; unlocking at
@@ -84,10 +84,19 @@ impl ReserveVault {
         env.storage()
             .persistent()
             .set(&DataKey::Locked(cert_id), &true);
-        env.storage().persistent().set(
-            &DataKey::UnlockAt(cert_id),
-            &Self::cert_settlement_deadline(&env, cert_id),
-        );
+        // The snapshot only ever moves later. A deposit made while a claim
+        // freeze held the deadline late keeps that deadline as the floor; a
+        // later top-up after the freeze lifts must not pull it back.
+        let previous: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UnlockAt(cert_id))
+            .unwrap_or(0);
+        let live = Self::cert_settlement_deadline(&env, cert_id);
+        let unlock_at = if previous > live { previous } else { live };
+        env.storage()
+            .persistent()
+            .set(&DataKey::UnlockAt(cert_id), &unlock_at);
 
         // The lock and its deadline must stay readable for at least as long as
         // the balance they guard: an archived `UnlockAt` would abort every
@@ -150,6 +159,13 @@ impl ReserveVault {
         );
 
         Self::set_balance(&env, cert_id, balance - amount);
+        // The balance just had its TTL extended, so the entries the eventual
+        // `release_to_operator` reads and writes must keep pace with it, or a
+        // partly paid reserve outlives its own `UnlockAt` and the release
+        // aborts on the archived entry. `balance > 0` here means a deposit
+        // wrote both.
+        Self::bump(&env, &DataKey::Locked(cert_id));
+        Self::bump(&env, &DataKey::UnlockAt(cert_id));
     }
 
     /// Operator reclaims this certificate's reserve only after its challenge
@@ -245,10 +261,9 @@ impl ReserveVault {
     /// The Registry owns the challenge window, so both the reserve here and the
     /// auditor's allocation in AuditorStaking unlock against the same live
     /// deadline. Each also keeps its own snapshot as a floor, and this one is
-    /// retaken at every deposit, the latest overwriting the last: a reserve
-    /// topped up while a claim window was open stays locked until that
-    /// window's close even after the freeze lifts, unless a later deposit
-    /// replaces the snapshot.
+    /// raised at every deposit and never lowered: a reserve topped up while a
+    /// claim window was open stays locked until that window's close even after
+    /// the freeze lifts.
     fn cert_settlement_deadline(env: &Env, cert_id: u64) -> u64 {
         env.invoke_contract(
             &Self::registry(env),
@@ -268,6 +283,10 @@ mod mock_registry {
         ExpiresAt(u64),
     }
 
+    /// Far longer than the vault's own 120-day runway, and under the test
+    /// host's `max_entry_ttl`.
+    pub const KEEP_ALIVE: u32 = 3_000_000;
+
     #[contract]
     pub struct MockRegistry;
 
@@ -280,6 +299,19 @@ mod mock_registry {
             env.storage()
                 .persistent()
                 .set(&MockKey::ExpiresAt(cert_id), &expires_at);
+            // Keep the mock itself alive across the long ledger jumps the TTL
+            // tests make, so only the vault's own entries can archive.
+            env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE);
+            env.storage().persistent().extend_ttl(
+                &MockKey::Operator(cert_id),
+                KEEP_ALIVE,
+                KEEP_ALIVE,
+            );
+            env.storage().persistent().extend_ttl(
+                &MockKey::ExpiresAt(cert_id),
+                KEEP_ALIVE,
+                KEEP_ALIVE,
+            );
         }
 
         pub fn get_cert_operator(env: Env, cert_id: u64) -> Address {
@@ -298,9 +330,30 @@ mod mock_registry {
     }
 }
 
+/// A token whose `transfer` moves nothing. The vault's own accounting is what
+/// these tests are about; custody runs against a real Stellar Asset Contract in
+/// the integration harness. A real SAC here would archive its own entries
+/// across the multi-month ledger jumps the TTL tests make.
+#[cfg(test)]
+mod mock_token {
+    use super::mock_registry::KEEP_ALIVE;
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct MockToken;
+
+    #[contractimpl]
+    impl MockToken {
+        pub fn transfer(env: Env, _from: Address, _to: Address, _amount: i128) {
+            env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::mock_registry::{MockRegistry, MockRegistryClient};
+    use super::mock_token::MockToken;
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Ledger as _},
@@ -354,5 +407,73 @@ mod tests {
 
         env.ledger().set_timestamp(1000); // before unlock_at — still locked
         client.release_to_operator(&1u64); // should panic
+    }
+
+    /// Vault wired to a no-op token, so deposit / pay / release can run.
+    fn setup_funded(env: &Env) -> (ReserveVaultClient<'_>, MockRegistryClient<'_>) {
+        let cm = Address::generate(env);
+        let token = env.register(MockToken, ());
+        let registry_id = env.register(MockRegistry, ());
+        let contract_id = env.register(ReserveVault, ());
+        let client = ReserveVaultClient::new(env, &contract_id);
+        client.initialize(&registry_id, &cm, &token);
+        (client, MockRegistryClient::new(env, &registry_id))
+    }
+
+    /// A deposit made while a claim freeze held the settlement deadline late
+    /// leaves that later deadline as the floor. Once the freeze lifts and the
+    /// live deadline drops back, a further deposit must not pull the floor
+    /// earlier with it.
+    #[test]
+    fn test_a_later_deposit_never_moves_the_unlock_snapshot_earlier() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, registry) = setup_funded(&env);
+        let operator = Address::generate(&env);
+
+        registry.set_cert(&1u64, &operator, &9_000u64); // freeze in force
+        client.deposit(&1u64, &100);
+        assert_eq!(client.get_unlock_at(&1u64), 9_000);
+
+        registry.set_cert(&1u64, &operator, &5_000u64); // freeze lifted
+        client.deposit(&1u64, &1);
+        assert_eq!(client.get_unlock_at(&1u64), 9_000);
+
+        // The floor is enforced, not just recorded.
+        env.ledger().set_timestamp(5_000);
+        assert!(client.try_release_to_operator(&1u64).is_err());
+        env.ledger().set_timestamp(9_000);
+        client.release_to_operator(&1u64);
+        assert_eq!(client.get_balance(&1u64), 0);
+    }
+
+    /// A settlement draw keeps the reserve alive, so it must keep alive every
+    /// per-certificate entry the eventual `release_to_operator` reads or
+    /// writes, not just the balance. Otherwise a partly paid reserve outlives
+    /// its own `UnlockAt` and the release aborts on the archived entry.
+    #[test]
+    fn test_a_partial_payout_keeps_the_release_entries_alive() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, registry) = setup_funded(&env);
+        let operator = Address::generate(&env);
+        let victim = Address::generate(&env);
+
+        env.ledger().set_sequence_number(100);
+        registry.set_cert(&1u64, &operator, &5_000u64);
+        client.deposit(&1u64, &100);
+
+        // Late in the deposit's 120-day runway, past the 60-day threshold, so
+        // every bump made here really extends.
+        env.ledger().set_sequence_number(100 + 100 * 17_280);
+        client.pay_from_reserve(&1u64, &victim, &40);
+
+        // Past the deposit-time TTL of `Locked` / `UnlockAt`, well inside the
+        // TTL the payout gave the balance.
+        env.ledger().set_sequence_number(100 + 125 * 17_280);
+        env.ledger().set_timestamp(5_000);
+        client.release_to_operator(&1u64);
+        assert_eq!(client.get_balance(&1u64), 0);
+        assert!(!client.is_locked(&1u64));
     }
 }
