@@ -1101,7 +1101,8 @@ fn hygiene_mode_kills_the_certificate_and_pays_a_flat_bounty_without_touching_th
     // could evidence — the arbiter states zero. Hygiene mode stays reachable
     // through the arbiter path precisely because the quantity is theirs to set.
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w.cm().resolve_by_arbiter(&id, &true, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &0i128, &w.cm().get_challenge(&id).victim);
     w.settle_window(cert_id);
 
     // Certificate invalidated.
@@ -1139,7 +1140,8 @@ fn hygiene_bounty_is_limited_to_the_forfeited_bond_pool() {
 
     let challenger_before = w.balance(&w.challenger);
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w.cm().resolve_by_arbiter(&id, &true, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &0i128, &w.cm().get_challenge(&id).victim);
     w.settle_window(cert_id);
     assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
 
@@ -1994,7 +1996,8 @@ fn arbiter_resolves_subjective_proof_types_both_ways() {
     // $300. That records the verdict and the quantity; the money moves at
     // window close, over the whole window.
     let stated_harm = 300_0000000i128;
-    w.cm().resolve_by_arbiter(&id, &true, &stated_harm);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &stated_harm, &w.cm().get_challenge(&id).victim);
     assert!(w.cm().get_challenge(&id).verdict == CmVerdict::Pending);
     w.settle_window(cert_id);
     assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
@@ -2023,7 +2026,8 @@ fn arbiter_resolves_subjective_proof_types_both_ways() {
     // No fraud found → the challenger forfeits the bond, nothing else moves.
     let (w2, cert_id2) = staked_and_attested();
     let id2 = w2.challenge(cert_id2, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w2.cm().resolve_by_arbiter(&id2, &false, &0i128);
+    w2.cm()
+        .resolve_by_arbiter(&id2, &false, &0i128, &w2.cm().get_challenge(&id2).victim);
     w2.settle_window(cert_id2);
     assert!(w2.verdict_of(id2) == CmVerdict::ChallengeFails);
     assert_eq!(w2.staking().get_stake(&w2.auditor), AUDITOR_STAKE);
@@ -2037,12 +2041,17 @@ fn arbiter_resolves_subjective_proof_types_both_ways() {
     let id3 = w3.challenge(cert_id3, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
     assert!(w3
         .cm()
-        .try_resolve_by_arbiter(&id3, &false, &100_0000000i128)
+        .try_resolve_by_arbiter(
+            &id3,
+            &false,
+            &100_0000000i128,
+            &w3.cm().get_challenge(&id3).victim
+        )
         .is_err());
     // ...as is a negative one.
     assert!(w3
         .cm()
-        .try_resolve_by_arbiter(&id3, &true, &-1i128)
+        .try_resolve_by_arbiter(&id3, &true, &-1i128, &w3.cm().get_challenge(&id3).victim)
         .is_err());
     assert!(w3.cm().get_challenge(&id3).verdict == CmVerdict::Pending);
     assert_eq!(w3.balance(&w3.treasury), 0);
@@ -2073,7 +2082,8 @@ fn arbiter_stated_harm_beyond_the_collateral_is_still_capped_by_payable() {
 
     let outrageous = 100_000_0000000i128; // $100,000
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w.cm().resolve_by_arbiter(&id, &true, &outrageous);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &outrageous, &w.cm().get_challenge(&id).victim);
     w.settle_window(cert_id);
 
     // payable = reserve + allocation = $400 + $600 = $1,000, and no more.
@@ -2127,7 +2137,12 @@ fn arbiter_cannot_direct_the_slash_to_a_victim_or_a_challenger() {
         &w.challenger,
         &MIN_CHALLENGE_STAKE,
     );
-    w.cm().resolve_by_arbiter(&id, &true, &50_000_0000000i128);
+    w.cm().resolve_by_arbiter(
+        &id,
+        &true,
+        &50_000_0000000i128,
+        &w.cm().get_challenge(&id).victim,
+    );
     w.settle_window(cert_id);
 
     // Every slashed stroop is in the treasury.
@@ -2151,7 +2166,10 @@ fn arbiter_resolution_rejects_non_arbiter() {
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
 
     w.env.set_auths(&[]);
-    assert!(w.cm().try_resolve_by_arbiter(&id, &true, &0i128).is_err());
+    assert!(w
+        .cm()
+        .try_resolve_by_arbiter(&id, &true, &0i128, &w.cm().get_challenge(&id).victim)
+        .is_err());
     assert!(w.cm().get_challenge(&id).verdict == CmVerdict::Pending);
     // Sanity: the arbiter is who we wired in.
     assert!(w.arbiter != w.challenger);
@@ -2167,7 +2185,10 @@ fn double_resolve_is_rejected_after_a_real_settlement() {
     let victim_after_first = w.balance(&w.victim);
 
     assert!(w.cm().try_close_window(&cert_id).is_err());
-    assert!(w.cm().try_resolve_by_arbiter(&id, &true, &0i128).is_err());
+    assert!(w
+        .cm()
+        .try_resolve_by_arbiter(&id, &true, &0i128, &w.cm().get_challenge(&id).victim)
+        .is_err());
     // And no second window may ever open on a settled certificate.
     assert!(w
         .cm()
@@ -3020,7 +3041,8 @@ fn the_arbiter_still_slashes_the_same_breach_when_it_states_harm() {
     // so the residual draws on the allocation.
     let harm = 1_200_0000000i128;
     let id = w.challenge(cert_id, ProofType::BoundExceeded, MIN_CHALLENGE_STAKE);
-    w.cm().resolve_by_arbiter(&id, &true, &harm);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &harm, &w.cm().get_challenge(&id).victim);
     w.settle_window(cert_id);
 
     //   victim = min(1200, 1000) = $1,000  <- the operator's own reserve
@@ -3594,7 +3616,8 @@ fn assessed_claim(
         ProofType::FakeSignature,
         MIN_CHALLENGE_STAKE,
     );
-    w.cm().resolve_by_arbiter(&id, &true, &harm);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &harm, &w.cm().get_challenge(&id).victim);
     id
 }
 
@@ -3944,12 +3967,13 @@ fn an_open_window_freezes_the_reserve_and_the_allocation_past_expiry() {
     w.set_time(filed_at);
     let id = w.challenge(cert_id, ProofType::InsufficientReserve, MIN_CHALLENGE_STAKE);
 
-    // The Registry's settlement deadline is now the window's close, not expiry.
+    // The Registry's settlement deadline is now held open until the window is
+    // settled (`u64::MAX`), not the window's close and not expiry.
     let closes_at = w.cm().window_closes_at(&cert_id);
     assert_eq!(closes_at, filed_at + CLAIM_WINDOW);
     assert_eq!(
         w.registry().get_cert_settlement_deadline(&cert_id),
-        closes_at
+        u64::MAX
     );
     assert!(w.registry().is_frozen(&cert_id));
 
@@ -3968,6 +3992,13 @@ fn an_open_window_freezes_the_reserve_and_the_allocation_past_expiry() {
     // admitted and the freeze lifts. Both sides unwind normally again.
     w.deposit_reserve(cert_id, 100_0000000);
     w.set_time(closes_at);
+
+    // Reaching `closes_at` is not enough: until somebody settles the window,
+    // it stays frozen and neither side of the collateral can walk away.
+    assert!(w.registry().is_frozen(&cert_id));
+    assert!(w.vault().try_release_to_operator(&cert_id).is_err());
+    assert!(w.staking().try_release_allocation(&cert_id).is_err());
+
     w.cm().close_window(&cert_id);
     assert!(w.verdict_of(id) == CmVerdict::Cured);
     assert!(!w.registry().is_frozen(&cert_id));
@@ -3995,7 +4026,8 @@ fn an_open_window_refuses_a_new_attestation() {
     w.deposit_reserve(cert_id, RESERVE_CLAIM);
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
     assert!(!w.registry().is_frozen(&cert_id));
-    w.cm().resolve_by_arbiter(&id, &true, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &0i128, &w.cm().get_challenge(&id).victim);
     assert!(w.registry().is_frozen(&cert_id));
 
     assert!(w
@@ -4254,7 +4286,8 @@ fn an_arbiter_rejection_closes_a_lone_claim_window_immediately() {
 
     // The arbiter rules it false, then ends the window. Not one second of the
     // 72 hours has elapsed. A rejection never freezes.
-    w.cm().resolve_by_arbiter(&id, &false, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&id, &false, &0i128, &w.cm().get_challenge(&id).victim);
     assert!(!w.registry().is_frozen(&cert_id));
     w.cm().close_window_early(&id);
     assert_eq!(w.env.ledger().timestamp(), opened_at);
@@ -4312,7 +4345,8 @@ fn an_arbiter_rejection_cannot_cut_short_a_window_holding_a_live_claim() {
 
     // The griefer files into it and is rejected by the arbiter.
     let grief = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w.cm().resolve_by_arbiter(&grief, &false, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&grief, &false, &0i128, &w.cm().get_challenge(&grief).victim);
 
     // THE EARLY CLOSE IS REFUSED. A live claim remains.
     assert!(w.cm().try_close_window_early(&grief).is_err());
@@ -4364,7 +4398,8 @@ fn an_unruled_claim_keeps_the_window_open() {
     );
 
     // `a` is rejected; `b` has not been ruled on at all.
-    w.cm().resolve_by_arbiter(&a, &false, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&a, &false, &0i128, &w.cm().get_challenge(&a).victim);
     assert!(w.cm().try_close_window_early(&a).is_err());
     // R3: neither claim is arbiter-UPHELD, so neither freezes the certificate.
     // The window is still open and still holds `b`; what it no longer does is
@@ -4373,7 +4408,8 @@ fn an_unruled_claim_keeps_the_window_open() {
     assert!(w.cm().get_window(&cert_id).is_some());
 
     // Once `b` is rejected as well, either rejected claim opens the door.
-    w.cm().resolve_by_arbiter(&b, &false, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&b, &false, &0i128, &w.cm().get_challenge(&b).victim);
     w.cm().close_window_early(&b);
     assert!(!w.registry().is_frozen(&cert_id));
     assert!(w.verdict_of(a) == CmVerdict::ChallengeFails);
@@ -4392,7 +4428,8 @@ fn an_unruled_claim_keeps_the_window_open() {
 fn a_non_arbiter_cannot_close_a_window_early() {
     let (w, cert_id) = window_world(RESERVE_CLAIM);
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w.cm().resolve_by_arbiter(&id, &false, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&id, &false, &0i128, &w.cm().get_challenge(&id).victim);
 
     // The operator has the most to gain from ending the window on their own
     // certificate. Signing as themselves is not enough.
@@ -4434,7 +4471,12 @@ fn a_non_arbiter_cannot_close_a_window_early() {
     // A claim the arbiter UPHELD is not a key to this door either.
     let (w2, cert2) = window_world(RESERVE_CLAIM);
     let upheld = w2.challenge(cert2, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w2.cm().resolve_by_arbiter(&upheld, &true, &10_0000000i128);
+    w2.cm().resolve_by_arbiter(
+        &upheld,
+        &true,
+        &10_0000000i128,
+        &w2.cm().get_challenge(&upheld).victim,
+    );
     assert!(w2.cm().try_close_window_early(&upheld).is_err());
 
     // Nor is a claim nobody has ruled on.
@@ -4456,7 +4498,8 @@ fn collateral_unwinds_normally_after_an_early_close() {
     let operator_before = w.balance(&w.operator);
 
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
-    w.cm().resolve_by_arbiter(&id, &false, &0i128);
+    w.cm()
+        .resolve_by_arbiter(&id, &false, &0i128, &w.cm().get_challenge(&id).victim);
     w.cm().close_window_early(&id);
 
     // The Registry's settlement deadline is back to the ordinary one — the
@@ -4598,9 +4641,9 @@ fn a_lawful_reserve_withdrawal_manufactures_a_free_total_slash_of_the_allocation
 /// `get_cert_settlement_deadline`, which returns the LATER of
 /// `expires_at + CHALLENGE_WINDOW` and the freeze the ChallengeManager writes
 /// when a backed claim (proven at filing, or upheld by the arbiter) opens or
-/// joins a window — so while such a window is open the deadline is its
-/// `closes_at`, joining claims pass, and the collateral cannot unwind
-/// underneath it. A window holding only unbacked claims sets no freeze.
+/// joins a window — so while such a window is open the deadline is held at
+/// `u64::MAX` until settlement, joining claims pass until `closes_at`, and the
+/// collateral cannot unwind underneath it. A window holding only unbacked claims sets no freeze.
 #[test]
 fn a_window_opened_before_the_deadline_still_admits_claims_and_settles() {
     let (w, cert_id) = window_world(900_0000000); // $100 short of its claim
@@ -4618,7 +4661,7 @@ fn a_window_opened_before_the_deadline_still_admits_claims_and_settles() {
     assert!(w.registry().is_frozen(&cert_id));
     assert_eq!(
         w.registry().get_cert_settlement_deadline(&cert_id),
-        closes_at
+        u64::MAX
     );
     assert!(w.vault().try_release_to_operator(&cert_id).is_err());
     assert!(w.staking().try_release_allocation(&cert_id).is_err());
@@ -4887,7 +4930,12 @@ fn a_backed_claim_re_arms_the_freeze_an_arbiter_gated_one_declined_to_take() {
     let id = w2.challenge(cert2, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
     assert!(!w2.registry().is_frozen(&cert2));
 
-    w2.cm().resolve_by_arbiter(&id, &true, &300_0000000i128);
+    w2.cm().resolve_by_arbiter(
+        &id,
+        &true,
+        &300_0000000i128,
+        &w2.cm().get_challenge(&id).victim,
+    );
     assert!(w2.registry().is_frozen(&cert2));
     assert!(w2.vault().try_release_to_operator(&cert2).is_err());
     assert!(w2.staking().try_release_allocation(&cert2).is_err());
@@ -4935,11 +4983,17 @@ fn the_arbiter_can_veto_a_true_insufficient_reserve_proof_and_burn_the_bond() {
     assert!(!filed.arbitrated);
 
     // THE VETO IS REFUSED. The arbiter cannot declare the vault wrong.
-    assert!(w.cm().try_resolve_by_arbiter(&id, &false, &0i128).is_err());
+    assert!(w
+        .cm()
+        .try_resolve_by_arbiter(&id, &false, &0i128, &w.cm().get_challenge(&id).victim)
+        .is_err());
     // Nor can they veto it in units instead of in words: leaving the verdict
     // alone and writing a token harm over the shortfall would drop the claim out
     // of the predicate group and shrink the slash to nothing. Same veto.
-    assert!(w.cm().try_resolve_by_arbiter(&id, &true, &1i128).is_err());
+    assert!(w
+        .cm()
+        .try_resolve_by_arbiter(&id, &true, &1i128, &w.cm().get_challenge(&id).victim)
+        .is_err());
 
     // Nothing was written by either attempt.
     let after = w.cm().get_challenge(&id);
@@ -4996,7 +5050,8 @@ fn the_arbiter_may_raise_a_predicate_harm_but_never_invent_or_erase_one() {
     // The victim lost more than the operator failed to commit. The arbiter may
     // say so, and saying so makes the claim compensable.
     let assessed = 1_400_0000000i128;
-    w.cm().resolve_by_arbiter(&id, &true, &assessed);
+    w.cm()
+        .resolve_by_arbiter(&id, &true, &assessed, &w.cm().get_challenge(&id).victim);
     let raised = w.cm().get_challenge(&id);
     assert!(raised.arbitrated);
     assert_eq!(raised.harm, assessed);
@@ -5035,12 +5090,22 @@ fn the_arbiter_may_raise_a_predicate_harm_but_never_invent_or_erase_one() {
     // it holds, in both directions.
     assert!(w2
         .cm()
-        .try_resolve_by_arbiter(&joined, &true, &500_0000000i128)
+        .try_resolve_by_arbiter(
+            &joined,
+            &true,
+            &500_0000000i128,
+            &w2.cm().get_challenge(&joined).victim
+        )
         .is_err());
     assert!(!w2.cm().get_challenge(&joined).proven);
 
     // Confirming the predicate is all that is left, and it changes nothing.
-    w2.cm().resolve_by_arbiter(&joined, &false, &0i128);
+    w2.cm().resolve_by_arbiter(
+        &joined,
+        &false,
+        &0i128,
+        &w2.cm().get_challenge(&joined).victim,
+    );
     w2.settle_window(cert2);
     assert!(w2.verdict_of(joined) == CmVerdict::ChallengeFails);
     assert_eq!(
@@ -5050,4 +5115,75 @@ fn the_arbiter_may_raise_a_predicate_harm_but_never_invent_or_erase_one() {
     assert_eq!(w2.allocation_of(cert2), ALLOCATION);
     assert_eq!(w2.balance(&w2.victim2), 0);
     assert_eq!(w2.total_in_the_system(), FUNDING * 5);
+}
+
+// ---------------------------------------------------------------------------
+// Settlement design: who is paid, and when collateral may leave
+// ---------------------------------------------------------------------------
+
+/// **The arbiter names the victim.** A challenger may name anyone as the victim
+/// when filing, themselves included. That address is only a suggestion: when
+/// the arbiter upholds the claim, the address the arbiter names is the one the
+/// victim payout goes to.
+#[test]
+fn the_arbiter_names_the_victim_not_the_challenger() {
+    let (w, cert_id) = window_world(RESERVE_CLAIM);
+
+    // The challenger names themselves.
+    let id = w.challenge_as(
+        &w.challenger,
+        &w.challenger,
+        cert_id,
+        ProofType::FakeSignature,
+        MIN_CHALLENGE_STAKE,
+    );
+
+    // The arbiter upholds $300 of harm and names the real victim.
+    let harm = 300_0000000i128;
+    w.cm().resolve_by_arbiter(&id, &true, &harm, &w.victim);
+    assert!(w.cm().get_challenge(&id).victim == w.victim);
+
+    let challenger_before = w.balance(&w.challenger);
+    w.settle_window(cert_id);
+    assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
+
+    //   victim = min(300, 1000) = $300  <- the operator's reserve covers it
+    assert_eq!(w.balance(&w.victim), harm);
+    // The challenger gets the bond back and a fee share, never the victim pool.
+    assert!(w.balance(&w.challenger) - challenger_before < harm);
+}
+
+/// **An open window holds the collateral, frozen or not.** A `FakeSignature`
+/// claim sets no freeze until the arbiter rules (R3), so the Registry's
+/// deadline does not move. If that deadline passes while the window is open,
+/// the vaults still refuse to release, and the arbiter's verdict settles
+/// against the full reserve rather than an empty one.
+#[test]
+fn an_unruled_fake_signature_window_holds_the_collateral_past_the_deadline() {
+    let (w, cert_id) = window_world(RESERVE_CLAIM);
+
+    w.set_time(SETTLEMENT_DEADLINE - 1);
+    let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
+    assert!(!w.registry().is_frozen(&cert_id));
+
+    // The ordinary deadline is now behind us, and nothing has frozen the
+    // certificate.
+    w.set_time(SETTLEMENT_DEADLINE + 1);
+    assert_eq!(
+        w.registry().get_cert_settlement_deadline(&cert_id),
+        SETTLEMENT_DEADLINE
+    );
+
+    // The open window alone keeps both sides of the collateral in place.
+    assert!(w.vault().try_release_to_operator(&cert_id).is_err());
+    assert!(w.staking().try_release_allocation(&cert_id).is_err());
+    assert_eq!(w.reserve_of(cert_id), RESERVE_CLAIM);
+    assert_eq!(w.allocation_of(cert_id), ALLOCATION);
+
+    // The arbiter rules inside the window; the verdict pays from a full pot.
+    let harm = 300_0000000i128;
+    w.cm().resolve_by_arbiter(&id, &true, &harm, &w.victim);
+    w.settle_window(cert_id);
+    assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
+    assert_eq!(w.balance(&w.victim), harm);
 }
