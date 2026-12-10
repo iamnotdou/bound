@@ -13,6 +13,13 @@ const LEDGERS_PER_DAY: u32 = 17_280;
 pub const TTL_THRESHOLD: u32 = 60 * LEDGERS_PER_DAY;
 pub const TTL_EXTEND_TO: u32 = 120 * LEDGERS_PER_DAY;
 
+/// Local copy of `registry::CHALLENGE_WINDOW_SECONDS` (contracts/registry/src/lib.rs),
+/// which this crate cannot import without linking the Registry's wasm. Keep
+/// the two equal: the base settlement deadline the deposit snapshot records is
+/// `expires_at + CHALLENGE_WINDOW_SECONDS`, exactly as the Registry computes it
+/// before any freeze.
+const CHALLENGE_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
+
 #[contracttype]
 pub enum DataKey {
     Registry,
@@ -25,12 +32,12 @@ pub enum DataKey {
     Balance(u64),
     Locked(u64),
     /// Snapshot of the ledger time at which this certificate's reserve may be
-    /// reclaimed by its operator: the latest *settlement deadline* the
-    /// Registry reported at any deposit (`expires_at +
-    /// CHALLENGE_WINDOW_SECONDS`, or a claim freeze then in force if that is
-    /// later), not its expiry. Each deposit can only move it later.
+    /// reclaimed by its operator: the certificate's base *settlement deadline*
+    /// (`expires_at + CHALLENGE_WINDOW_SECONDS`), not its expiry, and never a
+    /// claim freeze. Each deposit can only move it later.
     /// `release_to_operator` treats it as a floor and also reads the live
-    /// deadline, so the later of the two applies. A proof about
+    /// deadline (which includes any freeze) and the ChallengeManager's open
+    /// window, so all three must clear. A proof about
     /// post-expiry activity only becomes provable after expiry; unlocking at
     /// `expires_at` would let the operator withdraw the reserve before the
     /// proof could ever be filed against it.
@@ -84,16 +91,20 @@ impl ReserveVault {
         env.storage()
             .persistent()
             .set(&DataKey::Locked(cert_id), &true);
-        // The snapshot only ever moves later. A deposit made while a claim
-        // freeze held the deadline late keeps that deadline as the floor; a
-        // later top-up after the freeze lifts must not pull it back.
+        // The snapshot records the BASE settlement deadline only, never a
+        // freeze. While a backed claim window is unsettled the Registry reports
+        // the deadline as `u64::MAX`, and topping up then is how an operator
+        // cures an `InsufficientReserve` claim; snapshotting that would lock
+        // the reserve forever once settlement clears the freeze. Open windows
+        // are held at release instead, by the live deadline and the
+        // ChallengeManager's window check. The snapshot still only moves later.
         let previous: u64 = env
             .storage()
             .persistent()
             .get(&DataKey::UnlockAt(cert_id))
             .unwrap_or(0);
-        let live = Self::cert_settlement_deadline(&env, cert_id);
-        let unlock_at = if previous > live { previous } else { live };
+        let base = Self::cert_base_deadline(&env, cert_id);
+        let unlock_at = if previous > base { previous } else { base };
         env.storage()
             .persistent()
             .set(&DataKey::UnlockAt(cert_id), &unlock_at);
@@ -169,18 +180,19 @@ impl ReserveVault {
     }
 
     /// Operator reclaims this certificate's reserve only after its challenge
-    /// window has closed — `expires_at + CHALLENGE_WINDOW_SECONDS`, not `expires_at`.
+    /// window has closed — `expires_at + CHALLENGE_WINDOW_SECONDS`, not `expires_at`
+    /// — and only while the ChallengeManager has no claim window open on it.
     pub fn release_to_operator(env: Env, cert_id: u64) {
         let operator = Self::cert_operator(&env, cert_id);
         operator.require_auth();
 
-        // The deposit-time snapshot is a floor, not the answer. DESIGN-V2 §1
-        // lets an open claim window push the certificate's settlement deadline
-        // out past `expires_at + CHALLENGE_WINDOW_SECONDS`, and a snapshot taken when
-        // the reserve was funded cannot know about a window opened later. So
-        // the live deadline is read every time and the later of the two wins:
-        // the operator cannot withdraw the collateral that a live window is
-        // about to settle against.
+        // The deposit-time snapshot is a floor, not the answer: it records only
+        // the base deadline, `expires_at + CHALLENGE_WINDOW_SECONDS`. DESIGN-V2
+        // §1 lets a backed claim window freeze the certificate (the Registry
+        // then reports `u64::MAX` until settlement), and that freeze lives only
+        // in the live deadline. So the live deadline is read every time and the
+        // later of the two wins: the operator cannot withdraw the collateral
+        // that a frozen window is about to settle against.
         let snapshot: u64 = env
             .storage()
             .persistent()
@@ -190,6 +202,17 @@ impl ReserveVault {
         let unlock_at = if snapshot > live { snapshot } else { live };
         if env.ledger().timestamp() < unlock_at {
             panic!("reserve_still_locked");
+        }
+
+        // The deadline only covers windows that froze the certificate. An
+        // arbiter-gated claim (an unruled `FakeSignature`, R3) opens a window
+        // without a freeze, so the deadline can pass while it is still open;
+        // releasing then would leave a later fraud verdict settling against
+        // an empty pot. Settlement removes the window, so this never blocks
+        // a release after it. A window past its close still counts until
+        // someone calls the ChallengeManager's permissionless `close_window`.
+        if Self::claim_window_open(&env, cert_id) {
+            panic!("claim_window_open");
         }
 
         let balance = Self::balance_of(&env, cert_id);
@@ -250,6 +273,35 @@ impl ReserveVault {
         env.storage().instance().get(&DataKey::Registry).unwrap()
     }
 
+    /// Read-only: does the ChallengeManager hold an open claim window on this
+    /// certificate? Its `window_closes_at` returns `0` exactly when none is
+    /// stored.
+    fn claim_window_open(env: &Env, cert_id: u64) -> bool {
+        let cm: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ChallengeManager)
+            .unwrap();
+        let closes_at: u64 = env.invoke_contract(
+            &cm,
+            &Symbol::new(env, "window_closes_at"),
+            Vec::from_array(env, [cert_id.into_val(env)]),
+        );
+        closes_at != 0
+    }
+
+    /// `expires_at + CHALLENGE_WINDOW_SECONDS` with no freeze term, computed
+    /// as the Registry does (saturating). The Registry exposes no view of the
+    /// base alone, so this reads `get_cert_expires_at`.
+    fn cert_base_deadline(env: &Env, cert_id: u64) -> u64 {
+        let expires_at: u64 = env.invoke_contract(
+            &Self::registry(env),
+            &Symbol::new(env, "get_cert_expires_at"),
+            Vec::from_array(env, [cert_id.into_val(env)]),
+        );
+        expires_at.saturating_add(CHALLENGE_WINDOW_SECONDS)
+    }
+
     fn cert_operator(env: &Env, cert_id: u64) -> Address {
         env.invoke_contract(
             &Self::registry(env),
@@ -260,10 +312,9 @@ impl ReserveVault {
 
     /// The Registry owns the challenge window, so both the reserve here and the
     /// auditor's allocation in AuditorStaking unlock against the same live
-    /// deadline. Each also keeps its own snapshot as a floor, and this one is
-    /// raised at every deposit and never lowered: a reserve topped up while a
-    /// claim window was open stays locked until that window's close even after
-    /// the freeze lifts.
+    /// deadline, freeze included. Each also keeps its own snapshot of the base
+    /// deadline as a floor (`cert_base_deadline` here); neither snapshot ever
+    /// records a freeze.
     fn cert_settlement_deadline(env: &Env, cert_id: u64) -> u64 {
         env.invoke_contract(
             &Self::registry(env),
@@ -281,6 +332,7 @@ mod mock_registry {
     pub enum MockKey {
         Operator(u64),
         ExpiresAt(u64),
+        Freeze(u64),
     }
 
     /// Far longer than the vault's own 120-day runway, and under the test
@@ -321,11 +373,36 @@ mod mock_registry {
                 .expect("certificate_not_found")
         }
 
-        pub fn get_cert_settlement_deadline(env: Env, cert_id: u64) -> u64 {
+        /// What the ChallengeManager writes through `set_claim_freeze`:
+        /// `u64::MAX` while a backed window is unsettled, `0` once settled.
+        pub fn set_freeze(env: Env, cert_id: u64, until: u64) {
+            env.storage()
+                .persistent()
+                .set(&MockKey::Freeze(cert_id), &until);
+        }
+
+        pub fn get_cert_expires_at(env: Env, cert_id: u64) -> u64 {
             env.storage()
                 .persistent()
                 .get(&MockKey::ExpiresAt(cert_id))
                 .expect("certificate_not_found")
+        }
+
+        /// As the real Registry: the later of `expires_at +
+        /// CHALLENGE_WINDOW_SECONDS` and any freeze.
+        pub fn get_cert_settlement_deadline(env: Env, cert_id: u64) -> u64 {
+            let base = Self::get_cert_expires_at(env.clone(), cert_id)
+                .saturating_add(super::CHALLENGE_WINDOW_SECONDS);
+            let freeze: u64 = env
+                .storage()
+                .persistent()
+                .get(&MockKey::Freeze(cert_id))
+                .unwrap_or(0);
+            if freeze > base {
+                freeze
+            } else {
+                base
+            }
         }
     }
 }
@@ -350,9 +427,33 @@ mod mock_token {
     }
 }
 
+/// The ChallengeManager, as far as the vault reads it: whether a claim window
+/// is open on a certificate. `0` means none, as in the real contract.
+#[cfg(test)]
+mod mock_challenge_manager {
+    use super::mock_registry::KEEP_ALIVE;
+    use soroban_sdk::{contract, contractimpl, Env};
+
+    #[contract]
+    pub struct MockChallengeManager;
+
+    #[contractimpl]
+    impl MockChallengeManager {
+        pub fn set_window(env: Env, cert_id: u64, closes_at: u64) {
+            env.storage().persistent().set(&cert_id, &closes_at);
+            env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE);
+        }
+
+        pub fn window_closes_at(env: Env, cert_id: u64) -> u64 {
+            env.storage().persistent().get(&cert_id).unwrap_or(0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::mock_registry::{MockRegistry, MockRegistryClient};
+    use super::mock_challenge_manager::{MockChallengeManager, MockChallengeManagerClient};
+    use super::mock_registry::{MockRegistry, MockRegistryClient, KEEP_ALIVE};
     use super::mock_token::MockToken;
     use super::*;
     use soroban_sdk::{
@@ -409,42 +510,89 @@ mod tests {
         client.release_to_operator(&1u64); // should panic
     }
 
-    /// Vault wired to a no-op token, so deposit / pay / release can run.
-    fn setup_funded(env: &Env) -> (ReserveVaultClient<'_>, MockRegistryClient<'_>) {
-        let cm = Address::generate(env);
+    /// Vault wired to a no-op token and a ChallengeManager that answers
+    /// `window_closes_at`, so deposit / pay / release can run.
+    fn setup_funded(
+        env: &Env,
+    ) -> (
+        ReserveVaultClient<'_>,
+        MockRegistryClient<'_>,
+        MockChallengeManagerClient<'_>,
+    ) {
+        let cm = env.register(MockChallengeManager, ());
+        // Kept alive across the TTL test's ledger jumps; no window is open.
+        env.as_contract(&cm, || {
+            env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE)
+        });
         let token = env.register(MockToken, ());
         let registry_id = env.register(MockRegistry, ());
         let contract_id = env.register(ReserveVault, ());
         let client = ReserveVaultClient::new(env, &contract_id);
         client.initialize(&registry_id, &cm, &token);
-        (client, MockRegistryClient::new(env, &registry_id))
+        (
+            client,
+            MockRegistryClient::new(env, &registry_id),
+            MockChallengeManagerClient::new(env, &cm),
+        )
     }
 
-    /// A deposit made while a claim freeze held the settlement deadline late
-    /// leaves that later deadline as the floor. Once the freeze lifts and the
-    /// live deadline drops back, a further deposit must not pull the floor
-    /// earlier with it.
+    /// Window length, so test times read as `expires_at + W`.
+    const W: u64 = CHALLENGE_WINDOW_SECONDS;
+
+    /// The snapshot only ever moves later. The real Registry never changes a
+    /// certificate's `expires_at`, so this is defensive: a later deposit
+    /// against a smaller base must not pull the floor earlier.
     #[test]
     fn test_a_later_deposit_never_moves_the_unlock_snapshot_earlier() {
         let env = Env::default();
         env.mock_all_auths();
-        let (client, registry) = setup_funded(&env);
+        let (client, registry, _cm) = setup_funded(&env);
         let operator = Address::generate(&env);
 
-        registry.set_cert(&1u64, &operator, &9_000u64); // freeze in force
+        registry.set_cert(&1u64, &operator, &9_000u64);
         client.deposit(&1u64, &100);
-        assert_eq!(client.get_unlock_at(&1u64), 9_000);
+        assert_eq!(client.get_unlock_at(&1u64), 9_000 + W);
 
-        registry.set_cert(&1u64, &operator, &5_000u64); // freeze lifted
+        registry.set_cert(&1u64, &operator, &5_000u64);
         client.deposit(&1u64, &1);
-        assert_eq!(client.get_unlock_at(&1u64), 9_000);
+        assert_eq!(client.get_unlock_at(&1u64), 9_000 + W);
 
         // The floor is enforced, not just recorded.
-        env.ledger().set_timestamp(5_000);
+        env.ledger().set_timestamp(5_000 + W);
         assert!(client.try_release_to_operator(&1u64).is_err());
-        env.ledger().set_timestamp(9_000);
+        env.ledger().set_timestamp(9_000 + W);
         client.release_to_operator(&1u64);
         assert_eq!(client.get_balance(&1u64), 0);
+    }
+
+    /// Topping up during a backed window is how an operator cures an
+    /// `InsufficientReserve` claim, and the Registry reports the settlement
+    /// deadline as `u64::MAX` while that window is unsettled. The snapshot must
+    /// record the base deadline, not the freeze, or the reserve is locked
+    /// forever once settlement clears the freeze.
+    #[test]
+    fn test_a_deposit_during_a_settle_freeze_does_not_lock_the_reserve_forever() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, registry, cm) = setup_funded(&env);
+        let operator = Address::generate(&env);
+
+        registry.set_cert(&1u64, &operator, &5_000u64);
+        registry.set_freeze(&1u64, &u64::MAX); // backed window, unsettled
+        cm.set_window(&1u64, &3_000u64);
+        client.deposit(&1u64, &100); // the cure
+        assert_eq!(client.get_unlock_at(&1u64), 5_000 + W);
+
+        // Still held while the window is open and the freeze stands.
+        env.ledger().set_timestamp(5_000 + W);
+        assert!(client.try_release_to_operator(&1u64).is_err());
+
+        // Settlement: window removed, freeze cleared.
+        cm.set_window(&1u64, &0u64);
+        registry.set_freeze(&1u64, &0u64);
+        client.release_to_operator(&1u64);
+        assert_eq!(client.get_balance(&1u64), 0);
+        assert!(!client.is_locked(&1u64));
     }
 
     /// A settlement draw keeps the reserve alive, so it must keep alive every
@@ -455,7 +603,7 @@ mod tests {
     fn test_a_partial_payout_keeps_the_release_entries_alive() {
         let env = Env::default();
         env.mock_all_auths();
-        let (client, registry) = setup_funded(&env);
+        let (client, registry, _cm) = setup_funded(&env);
         let operator = Address::generate(&env);
         let victim = Address::generate(&env);
 
@@ -471,7 +619,49 @@ mod tests {
         // Past the deposit-time TTL of `Locked` / `UnlockAt`, well inside the
         // TTL the payout gave the balance.
         env.ledger().set_sequence_number(100 + 125 * 17_280);
-        env.ledger().set_timestamp(5_000);
+        env.ledger().set_timestamp(5_000 + W);
+        client.release_to_operator(&1u64);
+        assert_eq!(client.get_balance(&1u64), 0);
+        assert!(!client.is_locked(&1u64));
+    }
+
+    /// A claim window with no freeze behind it (an unruled `FakeSignature`
+    /// claim, R3) does not move the settlement deadline. Past that deadline the
+    /// reserve must still stay put while the window is open, or a later fraud
+    /// verdict settles against an empty pot.
+    #[test]
+    #[should_panic(expected = "claim_window_open")]
+    fn test_release_to_operator_refuses_while_a_claim_window_is_open() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, registry, cm) = setup_funded(&env);
+        let operator = Address::generate(&env);
+
+        registry.set_cert(&1u64, &operator, &5_000u64);
+        client.deposit(&1u64, &100);
+        cm.set_window(&1u64, &(7_000 + W));
+
+        env.ledger().set_timestamp(6_000 + W); // deadline passed, window open
+        client.release_to_operator(&1u64);
+    }
+
+    /// Settling a window clears it, and from then on the reserve unwinds on
+    /// the deadline alone.
+    #[test]
+    fn test_release_to_operator_proceeds_once_the_window_is_cleared() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, registry, cm) = setup_funded(&env);
+        let operator = Address::generate(&env);
+
+        registry.set_cert(&1u64, &operator, &5_000u64);
+        client.deposit(&1u64, &100);
+        cm.set_window(&1u64, &(7_000 + W));
+
+        env.ledger().set_timestamp(8_000 + W); // past the deadline and the close
+        assert!(client.try_release_to_operator(&1u64).is_err());
+
+        cm.set_window(&1u64, &0u64); // settled
         client.release_to_operator(&1u64);
         assert_eq!(client.get_balance(&1u64), 0);
         assert!(!client.is_locked(&1u64));

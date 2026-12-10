@@ -326,7 +326,8 @@ impl AuditorStaking {
     }
 
     /// The auditor frees a live allocation themselves, once the certificate's
-    /// settlement deadline has passed and no challenge can still land on it.
+    /// settlement deadline has passed, no challenge can still land on it, and
+    /// the ChallengeManager has no claim window open on it.
     pub fn release_allocation(env: Env, cert_id: u64) {
         let auditor: Address = env
             .storage()
@@ -351,6 +352,19 @@ impl AuditorStaking {
         let unlock_at = if snapshot > live { snapshot } else { live };
         if env.ledger().timestamp() < unlock_at {
             panic!("allocation_still_locked");
+        }
+
+        // The deadline only covers windows that froze the certificate. An
+        // arbiter-gated claim (an unruled `FakeSignature`, R3) opens a window
+        // without a freeze, so the deadline can pass while it is still open;
+        // freeing the allocation then would leave a later fraud verdict with
+        // nothing to slash. Settlement removes the window (and retires the
+        // allocation itself through `retire_allocation`, which this check does
+        // not touch), so this never blocks a release after it. A window past
+        // its close still counts until someone calls the ChallengeManager's
+        // permissionless `close_window`.
+        if Self::claim_window_open(&env, cert_id) {
+            panic!("claim_window_open");
         }
 
         Self::free_allocation(&env, cert_id);
@@ -437,6 +451,23 @@ impl AuditorStaking {
             &Symbol::new(env, "get_cert_settlement_deadline"),
             Vec::from_array(env, [cert_id.into_val(env)]),
         )
+    }
+
+    /// Read-only: does the ChallengeManager hold an open claim window on this
+    /// certificate? Its `window_closes_at` returns `0` exactly when none is
+    /// stored.
+    fn claim_window_open(env: &Env, cert_id: u64) -> bool {
+        let cm: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ChallengeManager)
+            .unwrap();
+        let closes_at: u64 = env.invoke_contract(
+            &cm,
+            &Symbol::new(env, "window_closes_at"),
+            Vec::from_array(env, [cert_id.into_val(env)]),
+        );
+        closes_at != 0
     }
 
     fn allocation_of(env: &Env, cert_id: u64) -> i128 {
