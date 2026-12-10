@@ -66,10 +66,23 @@ pub struct Coverage {
 // transaction rather than returning a default. Nothing here extended any TTL.
 // 17,280 ledgers is one day at the ~5s close; the full reasoning for 120 days
 // of runway, a threshold at half of it, and who pays the rent lives on the same
-// two constants in `contracts/registry/src/lib.rs`.
+// two constants in `contracts/registry/src/lib.rs`. Coverage records do not use
+// the flat 120 days: `bump_coverage` sizes them to the settlement deadline.
 const LEDGERS_PER_DAY: u32 = 17_280;
 pub const TTL_THRESHOLD: u32 = 60 * LEDGERS_PER_DAY;
 pub const TTL_EXTEND_TO: u32 = 120 * LEDGERS_PER_DAY;
+
+/// The Registry's `CHALLENGE_WINDOW_SECONDS`, repeated rather than imported
+/// (depending on the `registry` crate would link its contract into this wasm).
+/// A coverage record has to stay live until `expires_at` plus this window —
+/// the certificate's settlement deadline — because that is how late a fraud
+/// settlement can still reach `forfeit`.
+pub const CHALLENGE_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Slack on top of the settlement deadline when sizing a coverage record's
+/// TTL: ledgers do not close at exactly 5s, and a claim window can hold a
+/// certificate open past its plain deadline.
+const COVERAGE_TTL_MARGIN: u32 = 30 * LEDGERS_PER_DAY;
 
 #[contracttype]
 pub enum DataKey {
@@ -261,11 +274,10 @@ impl PremiumVault {
         // The coverage record has to stay reachable for the whole period it
         // covers plus settlement: an archived `Coverage` would abort `claim`,
         // `forfeit` and `terminate` alike, and step 4 of the waterfall with
-        // them. This bump buys `TTL_EXTEND_TO` (120 days) from now; a longer
-        // coverage stays reachable only if a later `claim`, `forfeit` or
-        // `terminate` bumps it again (or the entry is restored).
+        // them. `bump_coverage` sizes the TTL to the settlement deadline, so
+        // the record survives even if nobody touches it again.
         Self::bump_instance(&env);
-        Self::bump(&env, &DataKey::Coverage(cert_id));
+        Self::bump_coverage(&env, cert_id, start, duration);
     }
 
     /// Total yield accrued to this certificate's auditor so far, capped at
@@ -341,7 +353,7 @@ impl PremiumVault {
             .persistent()
             .set(&DataKey::Coverage(cert_id), &c);
         Self::bump_instance(&env);
-        Self::bump(&env, &DataKey::Coverage(cert_id));
+        Self::bump_coverage(&env, cert_id, c.start, c.duration);
         amount
     }
 
@@ -419,7 +431,7 @@ impl PremiumVault {
             .persistent()
             .set(&DataKey::Coverage(cert_id), &c);
         Self::bump_instance(&env);
-        Self::bump(&env, &DataKey::Coverage(cert_id));
+        Self::bump_coverage(&env, cert_id, c.start, c.duration);
 
         let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
         let client = token::Client::new(&env, &token_addr);
@@ -470,7 +482,7 @@ impl PremiumVault {
             .persistent()
             .set(&DataKey::Coverage(cert_id), &c);
         Self::bump_instance(&env);
-        Self::bump(&env, &DataKey::Coverage(cert_id));
+        Self::bump_coverage(&env, cert_id, c.start, c.duration);
 
         if unaccrued > 0 {
             let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
@@ -495,11 +507,42 @@ impl PremiumVault {
             .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
-    /// Defect L2. Bump one persistent entry.
-    fn bump(env: &Env, key: &DataKey) {
+    /// Defect L2, sized to the certificate. Bump one coverage record so it stays
+    /// live until the settlement deadline (`start + duration` is the
+    /// certificate's `expires_at`, plus `CHALLENGE_WINDOW_SECONDS`) with
+    /// `COVERAGE_TTL_MARGIN` to spare.
+    ///
+    /// A flat 120 days was not enough: a coverage longer than that, untouched
+    /// after payment, archived before its deadline and a fraud settlement then
+    /// aborted on `forfeit`.
+    ///
+    /// The threshold is the TTL the deadline needs (never below
+    /// `TTL_THRESHOLD`), and an extension goes 60 days past it — the same
+    /// threshold-to-target gap as the flat constants. So a record whose TTL
+    /// already reaches the deadline is left alone, and one that falls short is
+    /// extended past it. Past the deadline this reduces exactly to the flat
+    /// `TTL_THRESHOLD` / `TTL_EXTEND_TO`. Both are capped at the host's
+    /// `max_ttl()`; a certificate longer than that is covered only that far.
+    fn bump_coverage(env: &Env, cert_id: u64, start: u64, duration: u64) {
+        let deadline = start
+            .saturating_add(duration)
+            .saturating_add(CHALLENGE_WINDOW_SECONDS);
+        let seconds_left = deadline.saturating_sub(env.ledger().timestamp());
+        // 17,280 ledgers a day is one ledger per 5 seconds; round up.
+        let per_ledger = 86_400 / LEDGERS_PER_DAY as u64;
+        let ledgers_left = u32::try_from(seconds_left.div_ceil(per_ledger)).unwrap_or(u32::MAX);
+
+        let max = env.storage().max_ttl();
+        let threshold = ledgers_left
+            .saturating_add(COVERAGE_TTL_MARGIN)
+            .max(TTL_THRESHOLD)
+            .min(max);
+        let extend_to = threshold
+            .saturating_add(TTL_EXTEND_TO - TTL_THRESHOLD)
+            .min(max);
         env.storage()
             .persistent()
-            .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            .extend_ttl(&DataKey::Coverage(cert_id), threshold, extend_to);
     }
 
     pub fn get_coverage(env: Env, cert_id: u64) -> Coverage {
