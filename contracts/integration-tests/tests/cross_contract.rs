@@ -1534,15 +1534,16 @@ fn defect_initialize_requires_no_authorization() {
         .is_err());
 }
 
-/// KNOWN DEFECT (v2), two halves of one bug:
+/// KNOWN DEFECT (v2), and one half that is now closed:
 ///
-/// 1. `ChallengeManager` stores the FeeEscrow address at `initialize()` and
-///    then never calls it. `settle_fraud` does not invoke
+/// 1. Still open: `ChallengeManager` stores the FeeEscrow address at
+///    `initialize()` and then never calls it. `settle_fraud` does not invoke
 ///    `slash_to_challenger`, so a proven-fraudulent auditor still keeps the
 ///    audit fee the operator paid them.
-/// 2. `FeeEscrow` is a singleton whose `Released` flag is set once and never
-///    reset, so it can pay an auditor exactly once in the contract's lifetime.
-///    Every subsequent certificate's fee is stranded.
+/// 2. Closed: `FeeEscrow` is a single-use escrow. It used to accept a second
+///    deposit after its one release, and that fee was stranded for good. Now
+///    a second deposit is refused before any token moves, so nothing is
+///    stranded; the escrow still pays out only once in its lifetime.
 #[test]
 fn defect_fee_escrow_is_never_slashed_and_pays_out_only_once() {
     let (w, cert_id) = staked_and_attested();
@@ -1564,12 +1565,18 @@ fn defect_fee_escrow_is_never_slashed_and_pays_out_only_once() {
     assert!(w.escrow().is_released());
     assert_eq!(w.escrow().get_amount(), 0);
 
-    // And the escrow is now permanently spent. A second certificate's fee goes
-    // in but can never come out, because `Released` is never reset.
-    w.deposit_fee(fee);
-    assert_eq!(w.escrow().get_amount(), fee);
+    // And the escrow is now spent for good. A second certificate's fee is
+    // refused at the door rather than taken in and stranded: the operator
+    // keeps it, and the escrow holds nothing.
+    let operator_before = w.balance(&w.operator);
+    assert!(w
+        .escrow()
+        .try_deposit(&w.operator, &w.auditor, &fee)
+        .is_err());
+    assert_eq!(w.balance(&w.operator), operator_before);
+    assert_eq!(w.escrow().get_amount(), 0);
     assert!(w.escrow().try_release_to_auditor().is_err());
-    assert_eq!(w.balance(&w.escrow), fee);
+    assert_eq!(w.balance(&w.escrow), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -3979,12 +3986,16 @@ fn an_open_window_refuses_a_new_attestation() {
     let w = BoundWorld::new();
     w.set_time(1_000);
     w.stake_auditor(AUDITOR_STAKE);
-    // Published, unfunded, and NOT yet attested: `InsufficientReserve` is true
-    // against it the moment it exists. (Being unfunded, it would also fail
-    // §4's funding check; the freeze check runs first in `attest`, but this
-    // test does not separate the two.)
+    // Published, funded, and NOT yet attested. `InsufficientReserve` cannot
+    // freeze it any more (that proof needs an attested certificate), so the
+    // freeze here comes from a `FakeSignature` claim the arbiter upholds.
+    // Funding the reserve first means the only thing `attest` can refuse on
+    // is the freeze.
     let cert_id = w.publish_cert(BOUND, RESERVE_CLAIM, EXPIRES_AT);
-    w.challenge(cert_id, ProofType::InsufficientReserve, MIN_CHALLENGE_STAKE);
+    w.deposit_reserve(cert_id, RESERVE_CLAIM);
+    let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
+    assert!(!w.registry().is_frozen(&cert_id));
+    w.cm().resolve_by_arbiter(&id, &true, &0i128);
     assert!(w.registry().is_frozen(&cert_id));
 
     assert!(w
@@ -3995,6 +4006,34 @@ fn an_open_window_refuses_a_new_attestation() {
     assert_eq!(
         w.registry().get_certificate(&cert_id).status,
         CertStatus::Pending
+    );
+}
+
+/// A certificate between `publish` and `attest` has made no reserve promise
+/// yet, so `InsufficientReserve` is false against it. It used to read as
+/// proven (claimed reserve minus an empty vault), which froze the certificate
+/// for the window and then invalidated it with the challenger's bond refunded:
+/// anyone could kill any certificate in its publish-to-fund gap for gas.
+/// Now the claim is rejected at filing like any other false claim.
+#[test]
+fn an_insufficient_reserve_claim_cannot_kill_an_unattested_certificate() {
+    let w = BoundWorld::new();
+    w.set_time(1_000);
+    let cert_id = w.publish_cert(BOUND, RESERVE_CLAIM, EXPIRES_AT);
+    let challenger_before = w.balance(&w.challenger);
+
+    let id = w.challenge(cert_id, ProofType::InsufficientReserve, MIN_CHALLENGE_STAKE);
+
+    assert!(w.verdict_of(id) == CmVerdict::ChallengeFails);
+    assert!(!w.registry().is_frozen(&cert_id));
+    assert_eq!(w.cm().window_closes_at(&cert_id), 0);
+    assert_eq!(
+        w.registry().get_certificate(&cert_id).status,
+        CertStatus::Pending
+    );
+    assert_eq!(
+        w.balance(&w.challenger),
+        challenger_before - MIN_CHALLENGE_STAKE
     );
 }
 
