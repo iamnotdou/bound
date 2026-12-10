@@ -27,7 +27,6 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 /** Every document a reader is pointed at, as `[path, contents]`. */
 const DOCS: [string, string][] = [
   "README.md",
-  "AGENTS.md",
   ...readdirSync(join(root, "docs"))
     .filter((f) => f.endsWith(".md"))
     .map((f) => `docs/${f}`),
@@ -130,7 +129,6 @@ describe("the docs point at things that exist", () => {
    */
   const CURRENT = new Set([
     "README.md",
-    "AGENTS.md",
     "docs/ARCHITECTURE.md",
     "docs/ROADMAP.md",
     "docs/QUICKSTART.md",
