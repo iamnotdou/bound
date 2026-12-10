@@ -331,12 +331,13 @@ async function settle(state: RunState): Promise<void> {
       waitLine(state.windowClosesAt!, "the claim window lapses");
       return;
     }
-    const before = await bound.usdcBalance(challenger.publicKey());
-    await bound.closeClaimWindow(challenger, certId);
-    const after = await bound.usdcBalance(challenger.publicKey());
-    ok("window closed — the claim settled with no arbiter in the path");
+    const calls = await bound.closeClaimWindow(challenger, certId);
+    ok(`window closed in ${calls} call(s) — the claim settled with no arbiter in the path`);
+    // Settlement credits the bond and the hygiene bounty inside the
+    // ChallengeManager rather than sending them, so no recipient can block it.
+    // The challenger collects them with `withdraw_payout`.
     ok(
-      `challenger ${formatUsdc(before)} → ${formatUsdc(after)}: bond returned plus the hygiene bounty`,
+      "challenger credited: bond returned plus the hygiene bounty, collected with withdraw_payout",
     );
   }
 
