@@ -581,8 +581,8 @@ fn claiming_an_uncovered_certificate_panics() {
 ///
 /// The auditor claims a quarter of the coverage, then is slashed halfway
 /// through. They keep the quarter they already took. The accrued-but-unclaimed
-/// quarter goes to the victim (capped by harm), and the unaccrued half goes to
-/// the treasury. Nothing is clawed back.
+/// quarter goes to the victim (capped by harm), and the unaccrued half is
+/// credited to the treasury, which withdraws it. Nothing is clawed back.
 #[test]
 fn a_slashed_auditor_forfeits_unclaimed_yield_but_keeps_what_they_claimed() {
     let f = Fixture::new();
@@ -612,6 +612,11 @@ fn a_slashed_auditor_forfeits_unclaimed_yield_but_keeps_what_they_claimed() {
     assert_eq!(f.balance(&f.auditor), kept);
     // The other half: everything unclaimed is gone.
     assert_eq!(f.balance(&f.victim), accrued_unclaimed);
+    // The unaccrued half is credited to the treasury and held until it
+    // withdraws; the fee already reached it at payment.
+    assert_eq!(f.vault().treasury_owed(), unaccrued);
+    assert_eq!(f.balance(&f.vault), unaccrued);
+    assert_eq!(f.vault().withdraw_treasury(), unaccrued);
     assert_eq!(f.balance(&f.treasury), 3_0000000 + unaccrued); // fee + unaccrued
     assert_eq!(f.balance(&f.vault), 0);
 
@@ -653,13 +658,16 @@ fn the_victims_share_of_forfeited_premium_is_capped_by_harm() {
     let cap = 1_0000000i128; // only $1 of harm left uncovered
     assert_eq!(f.vault().forfeit(&1u64, &f.victim, &cap), cap);
     assert_eq!(f.balance(&f.victim), cap);
+    assert_eq!(f.vault().treasury_owed(), pot - cap);
+    assert_eq!(f.vault().withdraw_treasury(), pot - cap);
     assert_eq!(f.balance(&f.treasury), 3_0000000 + pot - cap);
     assert_eq!(f.balance(&f.auditor), 0);
     assert_eq!(f.balance(&f.vault), 0);
 }
 
 /// A zero cap — the operator's own reserve already covered the harm in full —
-/// sends the entire forfeited pot to the treasury and none of it to the victim.
+/// credits the entire forfeited pot to the treasury and pays none of it to the
+/// victim.
 #[test]
 fn a_zero_harm_cap_sends_the_whole_forfeiture_to_the_treasury() {
     let f = Fixture::new();
@@ -671,6 +679,7 @@ fn a_zero_harm_cap_sends_the_whole_forfeiture_to_the_treasury() {
     f.set_time(start + SECONDS_PER_YEAR / 2);
     assert_eq!(f.vault().forfeit(&1u64, &f.victim, &0i128), 0);
     assert_eq!(f.balance(&f.victim), 0);
+    assert_eq!(f.vault().withdraw_treasury(), 27_0000000);
     assert_eq!(f.balance(&f.treasury), 3_0000000 + 27_0000000);
     assert_eq!(f.balance(&f.vault), 0);
 }
@@ -770,6 +779,8 @@ fn hygiene_termination_leaves_the_accrued_share_claimable() {
     f.set_time(start + year / 2);
     let unaccrued = f.vault().terminate(&1u64);
     assert_eq!(unaccrued, pot / 2);
+    assert_eq!(f.vault().treasury_owed(), pot / 2);
+    assert_eq!(f.vault().withdraw_treasury(), pot / 2);
     assert_eq!(f.balance(&f.treasury), 3_0000000 + pot / 2);
 
     // The auditor's half is still theirs, and still claimable.
@@ -824,6 +835,11 @@ fn two_certificates_do_not_touch_each_other() {
     f.vault().forfeit(&1u64, &f.victim, &1_000_0000000i128);
     assert_eq!(f.vault().claimable(&1u64), 0);
     assert_eq!(f.vault().claimable(&2u64), pot_b / 2);
+    // What A forfeited to the treasury is held as a credit until withdrawn;
+    // it is not B's money and B's claim below cannot reach it.
+    let owed = f.vault().treasury_owed();
+    assert_eq!(f.balance(&f.vault), pot_b + owed);
+    assert_eq!(f.vault().withdraw_treasury(), owed);
     assert_eq!(f.balance(&f.vault), pot_b);
 
     // B's auditor still gets every stroop of B, at the right time.
@@ -914,4 +930,264 @@ fn a_coverage_longer_than_the_host_maximum_is_capped_not_refused() {
     f.vault().pay_premium(&1u64);
     let max = f.env.as_contract(&f.vault, || f.env.storage().max_ttl());
     assert_eq!(f.coverage_ttl(1), max);
+}
+
+// ---------------------------------------------------------------------------
+// 9. A treasury that cannot receive must not block settlement
+// ---------------------------------------------------------------------------
+
+mod blocking_token {
+    use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+    #[contracttype]
+    pub enum Key {
+        Balance(Address),
+        Blocked(Address),
+    }
+
+    /// A token with just the calls the vault makes, plus a switch that makes
+    /// any transfer *to* one address panic — the shape of a treasury with no
+    /// trustline, or one the issuer has deauthorised.
+    #[contract]
+    pub struct BlockingToken;
+
+    #[contractimpl]
+    impl BlockingToken {
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let b = Self::balance(env.clone(), to.clone());
+            env.storage()
+                .persistent()
+                .set(&Key::Balance(to), &(b + amount));
+        }
+        pub fn set_blocked(env: Env, who: Address, blocked: bool) {
+            env.storage().persistent().set(&Key::Blocked(who), &blocked);
+        }
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage()
+                .persistent()
+                .get(&Key::Balance(id))
+                .unwrap_or(0)
+        }
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            from.require_auth();
+            let blocked: bool = env
+                .storage()
+                .persistent()
+                .get(&Key::Blocked(to.clone()))
+                .unwrap_or(false);
+            if blocked {
+                panic!("cannot_receive");
+            }
+            let fb = Self::balance(env.clone(), from.clone());
+            if fb < amount {
+                panic!("insufficient_balance");
+            }
+            env.storage()
+                .persistent()
+                .set(&Key::Balance(from), &(fb - amount));
+            let tb = Self::balance(env.clone(), to.clone());
+            env.storage()
+                .persistent()
+                .set(&Key::Balance(to), &(tb + amount));
+        }
+    }
+}
+
+use blocking_token::{BlockingToken, BlockingTokenClient};
+
+impl Fixture {
+    /// The standard fixture, but on a `BlockingToken` instead of a SAC.
+    fn with_blocking_token() -> Self {
+        let env = Env::default();
+        env.mock_all_auths();
+        let operator = Address::generate(&env);
+        let auditor = Address::generate(&env);
+        let victim = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let cm = Address::generate(&env);
+        let token = env.register(BlockingToken, ());
+        let registry_id = env.register(MockRegistry, ());
+        let vault = env.register(PremiumVault, ());
+        PremiumVaultClient::new(&env, &vault).initialize(
+            &registry_id,
+            &cm,
+            &token,
+            &treasury,
+            &RATE_BPS,
+            &FEE_BPS,
+        );
+        BlockingTokenClient::new(&env, &token).mint(&operator, &FUNDING);
+        Self {
+            env,
+            vault,
+            registry: registry_id,
+            token,
+            operator,
+            auditor,
+            victim,
+            treasury,
+        }
+    }
+
+    fn set_treasury_can_receive(&self, yes: bool) {
+        BlockingTokenClient::new(&self.env, &self.token).set_blocked(&self.treasury, &!yes);
+    }
+}
+
+/// `forfeit` is called from the ChallengeManager's settlement. If it pushed the
+/// treasury's share and the treasury could not receive, the call would panic
+/// on every retry and the certificate would never finish settling.
+#[test]
+fn forfeit_succeeds_when_the_treasury_cannot_receive() {
+    let f = Fixture::with_blocking_token();
+    let start = 1_000u64;
+    let year = SECONDS_PER_YEAR;
+    f.set_time(start);
+    f.cert(1, 1_500_0000000, start, year);
+    f.vault().pay_premium(&1u64);
+    let pot = 27_0000000i128;
+    f.set_treasury_can_receive(false);
+
+    f.set_time(start + year / 2);
+    let cap = 1_0000000i128;
+    assert!(f.vault().try_forfeit(&1u64, &f.victim, &cap).is_ok());
+    assert_eq!(f.balance(&f.victim), cap);
+    // The treasury's share stays in the vault rather than failing the call.
+    assert_eq!(f.balance(&f.vault), pot - cap);
+}
+
+/// The same for `terminate`, which runs in the hygiene settlement.
+#[test]
+fn terminate_succeeds_when_the_treasury_cannot_receive() {
+    let f = Fixture::with_blocking_token();
+    let start = 1_000u64;
+    let year = SECONDS_PER_YEAR;
+    f.set_time(start);
+    f.cert(1, 1_500_0000000, start, year);
+    f.vault().pay_premium(&1u64);
+    let pot = 27_0000000i128;
+    f.set_treasury_can_receive(false);
+
+    f.set_time(start + year / 2);
+    assert_eq!(f.vault().try_terminate(&1u64), Ok(Ok(pot / 2)));
+    assert_eq!(f.balance(&f.vault), pot);
+    // The auditor's accrued half is still claimable.
+    assert_eq!(f.vault().claim(&1u64), pot / 2);
+}
+
+/// Once the treasury can receive again it collects the whole credit. While it
+/// cannot, `withdraw_treasury` fails and the credit stays where it was.
+#[test]
+fn the_treasury_withdraws_its_credit_once_it_can_receive() {
+    let f = Fixture::with_blocking_token();
+    let start = 1_000u64;
+    let year = SECONDS_PER_YEAR;
+    f.set_time(start);
+    f.cert(1, 1_500_0000000, start, year);
+    f.vault().pay_premium(&1u64);
+    let fee = 3_0000000i128;
+    let pot = 27_0000000i128;
+    f.set_treasury_can_receive(false);
+
+    f.set_time(start + year / 2);
+    f.vault().forfeit(&1u64, &f.victim, &0i128);
+    assert_eq!(f.vault().treasury_owed(), pot);
+
+    assert!(f.vault().try_withdraw_treasury().is_err());
+    assert_eq!(f.vault().treasury_owed(), pot);
+    assert_eq!(f.balance(&f.vault), pot);
+
+    f.set_treasury_can_receive(true);
+    assert_eq!(f.vault().withdraw_treasury(), pot);
+    assert_eq!(f.balance(&f.treasury), fee + pot);
+    assert_eq!(f.balance(&f.vault), 0);
+    assert_eq!(f.vault().treasury_owed(), 0);
+
+    // Nothing left: a second withdrawal moves nothing.
+    assert_eq!(f.vault().withdraw_treasury(), 0);
+    assert_eq!(f.balance(&f.treasury), fee + pot);
+}
+
+/// Only the stored treasury can withdraw, and the call asks for exactly its
+/// authorization.
+#[test]
+fn only_the_treasury_may_withdraw_its_credit() {
+    let f = Fixture::new();
+    let start = 1_000u64;
+    f.set_time(start);
+    f.cert(1, 1_500_0000000, start, SECONDS_PER_YEAR);
+    f.vault().pay_premium(&1u64);
+    f.set_time(start + SECONDS_PER_YEAR / 2);
+    let owed = f.vault().terminate(&1u64);
+    assert!(owed > 0);
+
+    // No authorization at all: refused, nothing moves.
+    f.env.set_auths(&[]);
+    assert!(f.vault().try_withdraw_treasury().is_err());
+    assert_eq!(f.vault().treasury_owed(), owed);
+
+    // Somebody else's authorization: refused.
+    let stranger = Address::generate(&f.env);
+    f.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &stranger,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &f.vault,
+            fn_name: "withdraw_treasury",
+            args: soroban_sdk::vec![&f.env],
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(f.vault().try_withdraw_treasury().is_err());
+    assert_eq!(f.vault().treasury_owed(), owed);
+
+    // The treasury's: paid.
+    f.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &f.treasury,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &f.vault,
+            fn_name: "withdraw_treasury",
+            args: soroban_sdk::vec![&f.env],
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(f.vault().withdraw_treasury(), owed);
+    assert_eq!(f.vault().treasury_owed(), 0);
+}
+
+/// The vault's token balance is exactly what it still owes: every open or
+/// closed coverage's `yield_pot - claimed`, plus the treasury's credit.
+#[test]
+fn the_vault_balance_is_the_unclaimed_pots_plus_the_treasury_credit() {
+    let f = Fixture::new();
+    let start = 1_000u64;
+    let year = SECONDS_PER_YEAR;
+    f.set_time(start);
+    for id in 1..=3u64 {
+        f.cert(id, 1_500_0000000 * id as i128, start, year);
+        f.vault().pay_premium(&id);
+    }
+    let owed_by_vault = |f: &Fixture| -> i128 {
+        (1..=3u64)
+            .map(|id| {
+                let c = f.vault().get_coverage(&id);
+                c.yield_pot - c.claimed
+            })
+            .sum::<i128>()
+            + f.vault().treasury_owed()
+    };
+    assert_eq!(f.balance(&f.vault), owed_by_vault(&f));
+
+    f.set_time(start + year / 4);
+    f.vault().claim(&1u64);
+    assert_eq!(f.balance(&f.vault), owed_by_vault(&f));
+
+    f.set_time(start + year / 2);
+    f.vault().forfeit(&1u64, &f.victim, &1_0000000i128);
+    assert_eq!(f.balance(&f.vault), owed_by_vault(&f));
+    f.vault().terminate(&2u64);
+    assert_eq!(f.balance(&f.vault), owed_by_vault(&f));
+    f.vault().claim(&2u64);
+    assert_eq!(f.balance(&f.vault), owed_by_vault(&f));
+    f.vault().withdraw_treasury();
+    assert_eq!(f.balance(&f.vault), owed_by_vault(&f));
 }
