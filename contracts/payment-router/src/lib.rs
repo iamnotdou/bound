@@ -28,12 +28,15 @@
 //! the underlying USDC SAC on `transfer` would emit two transfer events and a
 //! nested invocation, and settlement would break. So the router custodies the
 //! underlying USDC (via `deposit`/`withdraw`, which MAY call the SAC) and moves
-//! purely **internal** balances on `transfer`. `transfer_meter_makes_no_sub_
-//! invocation` proves the hot path stays flat.
+//! purely **internal** balances on `transfer`.
+//! `transfer_emits_exactly_one_event_and_makes_no_sub_invocation` and
+//! `metered_transfer_still_emits_exactly_one_transfer_event` prove the hot path
+//! stays flat.
 //!
 //! Because `transfer` may not call out, everything the hot path needs — the
-//! agent's certificate, its `expires_at`, its halt flag — is copied into router
-//! storage at `enroll` time and read locally afterwards.
+//! agent's certificate and its `expires_at` — is copied into router storage at
+//! `enroll` time and read locally afterwards; the halt flag lives in router
+//! storage to begin with.
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, token, Address, Env, IntoVal, String,
@@ -99,9 +102,11 @@ pub struct CertConfig {
     /// The operator named on the certificate, snapshotted at first enrollment.
     /// Only this address may halt, resume, or change the cap.
     pub operator: Address,
-    /// §6 float cap: the most underlying USDC the router will accept into this
-    /// certificate. This is the number that bounds what a stolen agent key can
-    /// reach — a thief cannot spend float the operator never deposited.
+    /// §6 float cap: the most float a `deposit` by one of this certificate's
+    /// agents may bring it to. It is checked on `deposit` only: value
+    /// transferred in to an agent raises the float uncapped, and balance an
+    /// agent held before enrolling was never counted. So it bounds what agents
+    /// can deposit, not the balance a stolen agent key can reach.
     pub float_cap: i128,
     /// §6 kill switch. Operator-only, both directions.
     pub halted: bool,
@@ -109,7 +114,8 @@ pub struct CertConfig {
 
 // Storage lifetime — defect L2. Soroban archives instance and persistent
 // entries whose TTL lapses, and reaching an archived entry aborts the
-// transaction rather than returning a default. Nothing here extended any TTL.
+// transaction rather than returning a default. Before L2, nothing here extended
+// any TTL.
 // 17,280 ledgers is one day at the ~5s close; the full reasoning for 120 days
 // of runway, a threshold at half of it, and who pays the rent lives on the same
 // two constants in `contracts/registry/src/lib.rs`.
@@ -122,14 +128,18 @@ pub enum DataKey {
     Registry,
     /// The underlying USDC SAC held in custody.
     Token,
-    /// Total internal supply. Invariant: equals the router's USDC balance.
+    /// Total internal supply. Invariant: never exceeds the router's USDC
+    /// balance (equal until a `burn`, or USDC sent to the router directly,
+    /// leaves underlying in custody that no balance claims).
     Supply,
     Balance(Address),
     Allowance(AllowanceKey),
     /// agent -> Enrollment. Presence is what "tracked" means (§8).
     Enrolled(Address),
     Cert(u64),
-    /// Underlying USDC currently held on behalf of this certificate.
+    /// Running float of this certificate's agents: their deposits and inbound
+    /// transfers, less their outflows, clamped at zero. Not seeded at `enroll`,
+    /// so it can understate what those agents actually hold.
     Float(u64),
     /// Cumulative gross flow routed by this certificate's agents. Monotone.
     Spent(u64),
@@ -159,7 +169,9 @@ impl PaymentRouter {
     // Enrollment — what makes an agent tracked (§8)
     // -----------------------------------------------------------------------
 
-    /// Bind `agent` to `cert_id` and set that certificate's float cap.
+    /// Bind `agent` to `cert_id` and, if this is the certificate's first
+    /// enrollment, set its float cap (later enrollments ignore `float_cap`,
+    /// though the `enroll` event still carries the value passed).
     ///
     /// **Both the agent and the operator must authorize, and neither alone is
     /// enough.**
@@ -223,8 +235,9 @@ impl PaymentRouter {
         }
 
         // The enrollment and the certificate config are what make an agent
-        // tracked. If either archived, `is_tracked` would abort rather than
-        // answer, and with it the meter, the kill switch and the float cap.
+        // tracked. If the enrollment archived, `is_tracked` would abort rather
+        // than answer; if either did, so would the meter, the kill switch and
+        // the float cap.
         Self::bump_instance(&env);
         Self::bump(&env, &DataKey::Enrolled(agent.clone()));
         Self::bump(&env, &DataKey::Cert(cert_id));
@@ -356,9 +369,9 @@ impl PaymentRouter {
     ///    does not have. It is the same authority that gates `halt`, `resume`
     ///    and `set_float_cap`.
     /// 2. **The money cannot reach a stranger.** The destination is not a
-    ///    parameter. It is the operator, and nothing else. And the float is the
-    ///    operator's own committed capital in the first place — this returns
-    ///    their money to them, it does not reach anyone else's.
+    ///    parameter. It is the operator, and nothing else. What is swept is the
+    ///    agent's whole router balance, though, not only float the operator
+    ///    committed — see the next section.
     ///
     /// ## Two decisions, stated rather than buried
     ///
@@ -369,23 +382,22 @@ impl PaymentRouter {
     /// to find any path out of the router that the halt did not close. And a
     /// timelock buys nothing here that is worth that: the standard reason to
     /// timelock a privileged sweep is to give *depositors* time to exit ahead
-    /// of an abusive admin, and there are no third-party depositors on this
-    /// balance — see the next paragraph.
+    /// of an abusive admin, and only the agent itself can `deposit` into this
+    /// balance — but see the next paragraph for who else can pay into it.
     ///
-    /// **An operator can sweep their agent's float at will, halt or no halt —
-    /// and that is acceptable.** Say it plainly: outside a compromise, nothing
-    /// stops an operator halting their own certificate and clawing the float
-    /// back at any moment. The agent's routed balance is money the operator
-    /// deposited under a cap the operator set, and the operator could already
-    /// reach all of it by halting and then `withdraw`ing after a resume. So
-    /// clawback creates **no new authority over anyone else's money** — it only
-    /// removes the requirement to re-arm the thief on the way. What it does
-    /// change is the *cost of the sweep* to the operator: it is now a one-call,
-    /// no-window operation. An agent is not a custodian and must never be
-    /// treated as one. Anyone extending this router so that a **third party**
-    /// can hold a balance under an enrolled agent's certificate must revisit
-    /// this function first, because that person's money would be inside the
-    /// sweep. Recorded in `docs/THREAT-MODEL.md` as residue, not as a fix.
+    /// **An operator can sweep their agent's balance at will, halt or no halt
+    /// — and that is the trade being made.** Say it plainly: outside a
+    /// compromise, nothing stops an operator halting their own certificate and
+    /// clawing the agent's balance back at any moment, without the agent's
+    /// authorization. Without clawback the operator had no path to that balance
+    /// at all: `withdraw`, `transfer` and `burn` from it all need the agent's
+    /// own authorization. So clawback **is** new authority over the agent's
+    /// balance, granted by the agent's consent at `enroll`. It is the
+    /// operator's own money only to the extent the operator funded it: value
+    /// anyone else `transfer`s to an enrolled agent, and any balance the agent
+    /// held before enrolling, sit in the same balance and are inside the sweep.
+    /// An agent is not a custodian and must never be treated as one. Recorded
+    /// in `docs/THREAT-MODEL.md` as residue, not as a fix.
     ///
     /// Returns the amount swept. Sweeping an already-empty balance is a no-op
     /// that returns `0` rather than panicking: clawback is compromise-response
@@ -406,8 +418,8 @@ impl PaymentRouter {
         // The agent must belong to *this* certificate. `cert_id` is not
         // redundant with the enrollment: passing both and checking them against
         // each other means a mistyped agent address on a certificate the caller
-        // does not operate fails the operator check instead of sweeping a
-        // stranger.
+        // does not operate fails the `agent_not_enrolled` check instead of
+        // sweeping a stranger.
         //
         // The agent is a parameter because a certificate may have several
         // enrolled agents (`enroll` lets later agents inherit the config) and
@@ -425,10 +437,11 @@ impl PaymentRouter {
         }
 
         // A pure internal balance move: no USDC leaves custody and `Supply` is
-        // untouched, so `total_supply() == usdc(router)` still holds. The
+        // untouched, so `total_supply() <= usdc(router)` still holds. The
         // operator can `withdraw` from their own balance afterwards on their
-        // own authority — that path is not halted, because the operator is not
-        // an enrolled agent of the certificate.
+        // own authority — that path is not halted unless the operator is itself
+        // an enrolled agent of a halted certificate (normally it is not enrolled
+        // at all).
         Self::debit(&env, &agent, amount);
         Self::credit(&env, &cfg.operator, amount);
 
@@ -482,7 +495,9 @@ impl PaymentRouter {
         Self::check_amount(amount);
 
         // §6: a deposit that would push the certificate's float above its cap is
-        // refused. This is the number that bounds a stolen agent key's reach.
+        // refused. This bounds what agents deposit; it does not bound an agent's
+        // balance, which inbound transfers and pre-enrollment holdings can take
+        // past the cap. A halted agent may still deposit.
         if let Some(e) = Self::enrollment(&env, &from) {
             let cfg = Self::cert_config(&env, e.cert_id);
             let next = Self::float(env.clone(), e.cert_id)
@@ -575,8 +590,8 @@ impl PaymentRouter {
         // temporary storage and SEP-41 gives them their own expiry: the caller
         // names `expiration_ledger` and `allowance_value` refuses anything past
         // it. Extending the entry's lifetime beyond the expiry the approver
-        // chose would be the contract overriding them; letting it archive early
-        // fails closed, to an allowance of zero.
+        // chose would be the contract overriding them; letting the temporary
+        // entry be evicted early fails closed, to an allowance of zero.
         env.storage().temporary().set(
             &DataKey::Allowance(AllowanceKey {
                 from: from.clone(),
@@ -629,8 +644,9 @@ impl PaymentRouter {
         String::from_str(&env, "bUSDC")
     }
 
-    /// Total internal supply. Invariant, asserted in the tests: this equals the
-    /// router's balance of the underlying USDC. Custody is never fractional.
+    /// Total internal supply. Invariant, asserted in the tests: this never
+    /// exceeds the router's balance of the underlying USDC (a `burn` leaves the
+    /// underlying stranded in custody). Custody is never fractional.
     pub fn total_supply(env: Env) -> i128 {
         Self::supply_of(&env)
     }
@@ -658,8 +674,9 @@ impl PaymentRouter {
             // for that certificate. It is counted, but not cap-checked: refusing
             // an inbound payment would make an honest agent unable to be paid,
             // and inbound value is not something a stolen key can conjure. The
-            // cap constrains what the operator commits, which is the exposure
-            // §6 is about.
+            // cap constrains only what agents `deposit`; value the operator, or
+            // anyone, transfers in to an agent is not capped, so the float can
+            // end up above the cap.
             Self::raise_float(env, e.cert_id, amount);
         }
 
@@ -677,10 +694,10 @@ impl PaymentRouter {
         env.storage()
             .persistent()
             .set(&DataKey::Spent(e.cert_id), &spent);
-        // The spend counter is the evidence `BoundExceeded` and
-        // `ExpiredCertificate` are proven from. It has to stay readable past
-        // the certificate's own expiry, which is exactly when those proofs get
-        // filed.
+        // The spend counter is the evidence `BoundExceeded` is proven from, as
+        // the `PostExpiry` record below is for `ExpiredCertificate`. Both have
+        // to stay readable past the certificate's own expiry, which is exactly
+        // when those proofs get filed.
         Self::bump(env, &DataKey::Spent(e.cert_id));
 
         let now = env.ledger().timestamp();
@@ -855,9 +872,11 @@ impl PaymentRouter {
         Self::set_float(env, cert_id, next);
     }
 
-    /// Float never goes negative: the balance check in `debit` already bounds
-    /// the outflow, and saturating here keeps a rounding surprise from bricking
-    /// the hot path.
+    /// Float never goes negative. The balance check in `debit` does not bound
+    /// it — an agent can hold balance from before it enrolled, which was never
+    /// counted as float — so clamping at zero here is what keeps that outflow
+    /// from driving the float negative, which would hand later deposits
+    /// headroom beyond the cap.
     fn reduce_float(env: &Env, cert_id: u64, amount: i128) {
         let next = Self::float(env.clone(), cert_id)
             .saturating_sub(amount)

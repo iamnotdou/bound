@@ -246,11 +246,13 @@ fn burn_and_burn_from_reduce_balance_and_supply() {
 /// exactly one `transfer` call, emitting exactly one transfer event, with no
 /// sub-invocation.
 ///
-/// Proved three ways, because any one of them alone is circumstantial:
+/// Checked three ways, because any one of them alone is circumstantial:
 ///   1. exactly one event in the standard `("transfer", from, to) -> amount`
 ///      shape is emitted by the router and nothing else;
-///   2. the authorized invocation tree for the call has no sub-invocations;
-///   3. the underlying USDC ledger does not move at all, so no SAC call happened.
+///   2. the authorized invocation tree for the call has no sub-invocations
+///      (this sees only calls that require authorization);
+///   3. the router's USDC balance does not move, so no SAC transfer touched
+///      custody.
 #[test]
 fn transfer_emits_exactly_one_event_and_makes_no_sub_invocation() {
     let w = World::new();
@@ -271,7 +273,8 @@ fn transfer_emits_exactly_one_event_and_makes_no_sub_invocation() {
     assert_eq!(topics, expected);
     assert_eq!(i128::try_from_val(&w.env, &data).unwrap(), 4_0000000);
 
-    // (2) A flat authorization tree — nothing was invoked underneath.
+    // (2) A flat authorization tree — nothing needing authorization was
+    // invoked underneath.
     let auths = w.env.auths();
     assert_eq!(auths.len(), 1);
     assert_eq!(auths[0].0, w.agent);
@@ -280,7 +283,7 @@ fn transfer_emits_exactly_one_event_and_makes_no_sub_invocation() {
         "transfer must not invoke another contract"
     );
 
-    // (3) Custody untouched: the SAC was never called.
+    // (3) Custody untouched: no SAC transfer moved the router's USDC.
     assert_eq!(w.usdc_balance(&w.router_id), usdc_before);
 }
 
@@ -338,6 +341,9 @@ fn enrolling_twice_is_refused_for_the_same_and_a_different_certificate() {
     w.router.enroll(&w.agent, &CERT, &CAP);
 
     assert!(w.router.try_enroll(&w.agent, &CERT, &CAP).is_err());
+    // Certificate 2 is not in the mock registry, so this fails in
+    // `get_cert_operator` with `certificate_not_found` before `already_enrolled`
+    // is reached. It does not exercise the different-certificate refusal.
     assert!(w
         .router
         .try_enroll(&w.agent, &registry_cert2, &CAP)
@@ -368,7 +374,7 @@ fn tracked_transfers_accumulate_and_untracked_ones_do_not() {
 /// **The $1 shuttle, against the real router.**
 ///
 /// `spend-probe` proved the point in miniature; this proves it against the
-/// contract the protocol will actually deploy. One dollar of float moves back
+/// contract the protocol actually deploys. One dollar of float moves back
 /// and forth between two addresses the operator controls. Every hop is a real,
 /// authorized, correctly recorded payment. The counter climbs past the bound and
 /// nothing leaves the pair.
@@ -473,7 +479,7 @@ fn operator_halt_stops_routing_and_the_agent_key_cannot_clear_it() {
 
     w.router.transfer(&w.agent, &payee, &DOLLAR);
 
-    // Only the operator's authorization is honoured from here on.
+    // Only the operator's authorization is honoured for the halt.
     w.env.set_auths(&[]);
     w.env.mock_auths(&[MockAuth {
         address: &w.operator,
@@ -590,6 +596,9 @@ fn halt_suspends_pre_existing_allowances_without_destroying_them() {
     assert_fully_backed(&w);
 }
 
+/// Only one certificate exists here: the other party is an untracked holder,
+/// not an agent of a second certificate. What is asserted is that a halt does
+/// not gate an address enrolled on no certificate at all.
 #[test]
 fn halting_one_certificate_does_not_touch_another() {
     let w = World::new();
@@ -700,7 +709,8 @@ fn the_spend_counter_errors_rather_than_wrapping() {
     let payee = w.addr();
     w.enrolled(10_0000000);
 
-    // Drive the counter to within one dollar of i128::MAX.
+    // Drive the counter to one base unit below i128::MAX, so a one-dollar
+    // payment overflows it.
     w.env.as_contract(&w.router_id, || {
         w.env
             .storage()
@@ -741,8 +751,8 @@ fn views_on_an_unenrolled_certificate_read_zero() {
 // re-arming the thief.
 // ---------------------------------------------------------------------------
 
-/// The whole point: the operator gets their float back and the certificate
-/// stays halted.
+/// The whole point: the operator sweeps the agent's balance to themselves and
+/// the certificate stays halted.
 #[test]
 fn operator_claws_back_the_float_and_routing_stays_halted() {
     let w = World::new();
@@ -864,7 +874,8 @@ fn a_second_clawback_on_an_empty_balance_is_a_no_op() {
     assert_fully_backed(&w);
 }
 
-/// The agent has to belong to the certificate named in the call.
+/// The agent has to belong to the certificate named in the call. Only the
+/// unenrolled case is exercised here, not an agent of a different certificate.
 #[test]
 fn clawback_refuses_an_agent_that_is_not_enrolled_on_this_certificate() {
     let w = World::new();

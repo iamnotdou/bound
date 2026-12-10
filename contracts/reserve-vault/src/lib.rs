@@ -24,9 +24,13 @@ pub enum DataKey {
     // never draw down B.
     Balance(u64),
     Locked(u64),
-    /// Ledger time at which this certificate's reserve may be reclaimed by its
-    /// operator: the certificate's *settlement deadline*
-    /// (`expires_at + CHALLENGE_WINDOW`), not its expiry. A proof about
+    /// Snapshot, rewritten by every deposit, of the ledger time at which this
+    /// certificate's reserve may be reclaimed by its operator: the Registry's
+    /// *settlement deadline* at that deposit (`expires_at +
+    /// CHALLENGE_WINDOW_SECONDS`, or a claim freeze then in force if that is
+    /// later), not its expiry.
+    /// `release_to_operator` treats it as a floor and also reads the live
+    /// deadline, so the later of the two applies. A proof about
     /// post-expiry activity only becomes provable after expiry; unlocking at
     /// `expires_at` would let the operator withdraw the reserve before the
     /// proof could ever be filed against it.
@@ -87,7 +91,8 @@ impl ReserveVault {
 
         // The lock and its deadline must stay readable for at least as long as
         // the balance they guard: an archived `UnlockAt` would abort every
-        // later `release_to_operator`, stranding the reserve permanently.
+        // later `release_to_operator`, stranding the reserve until the entry is
+        // restored.
         Self::bump(&env, &DataKey::Locked(cert_id));
         Self::bump(&env, &DataKey::UnlockAt(cert_id));
     }
@@ -113,9 +118,11 @@ impl ReserveVault {
     /// Only the ChallengeManager can call this — it pays out of the reserve of
     /// the certificate under challenge, and no other.
     ///
-    /// Both settlement payments run through here: the victim's compensation and
-    /// the challenger's fee. Both are drawn from **the operator's own reserve
-    /// for this certificate**, which is what makes self-dealing a wash — a
+    /// Every settlement draw on the reserve runs through here: the victim's
+    /// compensation, the challenger's fee, and whatever part of either pot was
+    /// not handed out, which goes to the treasury. All are drawn from **the
+    /// operator's own reserve for this certificate**, which is what makes
+    /// self-dealing a wash — a
     /// colluding operator paying its own colluding "victim" is moving money
     /// from its left pocket to its right.
     pub fn pay_from_reserve(env: Env, cert_id: u64, to: Address, amount: i128) {
@@ -146,14 +153,14 @@ impl ReserveVault {
     }
 
     /// Operator reclaims this certificate's reserve only after its challenge
-    /// window has closed — `expires_at + CHALLENGE_WINDOW`, not `expires_at`.
+    /// window has closed — `expires_at + CHALLENGE_WINDOW_SECONDS`, not `expires_at`.
     pub fn release_to_operator(env: Env, cert_id: u64) {
         let operator = Self::cert_operator(&env, cert_id);
         operator.require_auth();
 
         // The deposit-time snapshot is a floor, not the answer. DESIGN-V2 §1
         // lets an open claim window push the certificate's settlement deadline
-        // out past `expires_at + CHALLENGE_WINDOW`, and a snapshot taken when
+        // out past `expires_at + CHALLENGE_WINDOW_SECONDS`, and a snapshot taken when
         // the reserve was funded cannot know about a window opened later. So
         // the live deadline is read every time and the later of the two wins:
         // the operator cannot withdraw the collateral that a live window is
@@ -236,7 +243,12 @@ impl ReserveVault {
     }
 
     /// The Registry owns the challenge window, so both the reserve here and the
-    /// auditor's allocation in AuditorStaking unlock at exactly the same instant.
+    /// auditor's allocation in AuditorStaking unlock against the same live
+    /// deadline. Each also keeps its own snapshot as a floor, and this one is
+    /// retaken at every deposit, the latest overwriting the last: a reserve
+    /// topped up while a claim window was open stays locked until that
+    /// window's close even after the freeze lifts, unless a later deposit
+    /// replaces the snapshot.
     fn cert_settlement_deadline(env: &Env, cert_id: u64) -> u64 {
         env.invoke_contract(
             &Self::registry(env),
@@ -312,7 +324,8 @@ mod tests {
         let (client, _registry, _cm) = setup(&env);
 
         // Note: actual token transfer tested in integration tests.
-        // Here we verify state management logic.
+        // Nothing is deposited here; this only checks the defaults an
+        // unfunded certificate reads back: zero balance, not locked.
         assert_eq!(client.get_balance(&1u64), 0);
         assert_eq!(client.get_balance(&2u64), 0);
         assert!(!client.is_locked(&1u64));

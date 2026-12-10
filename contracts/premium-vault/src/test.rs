@@ -1,9 +1,10 @@
 //! Unit tests for the PremiumVault.
 //!
-//! The vault reads five fields off the Registry and moves real tokens, so these
-//! tests register a mock Registry and an in-memory Stellar Asset Contract. Every
-//! assertion below is on a **balance** or on a stored amount — never on "it did
-//! not panic".
+//! The vault reads six fields off the Registry and moves real tokens, so these
+//! tests register a mock Registry and an in-memory Stellar Asset Contract. The
+//! happy-path assertions are on a **balance** or on a stored amount; the
+//! failure-path tests assert that the call errors (`try_*` is `Err`) or panics
+//! with a named message.
 //!
 //! USDC amounts are written as `<dollars>_<7 decimals>`, e.g. `10_0000000` is
 //! $10.
@@ -16,7 +17,7 @@ use soroban_sdk::{
 };
 
 // ---------------------------------------------------------------------------
-// A mock Registry exposing exactly the five getters the vault reads.
+// A mock Registry exposing exactly the six getters the vault reads.
 // ---------------------------------------------------------------------------
 
 mod mock_registry {
@@ -277,8 +278,8 @@ fn truncation_breaks_exact_linearity_by_at_most_one_stroop() {
     let doubled_bound = f.vault().quote(&(bound * 2), &ninety);
     assert_eq!(doubled_bound, 147_945_205);
 
-    // The error is always downward and always sub-stroop: the truncated price
-    // never exceeds the exact one.
+    // Linearity breaks by at most one stroop: floor(2x) - 2 * floor(x) is 0 or
+    // 1. (Separately, the truncated price never exceeds the exact one.)
     assert!(doubled_duration - base * 2 <= 1);
 }
 
@@ -313,8 +314,9 @@ fn a_zero_duration_certificate_pays_nothing_and_does_not_panic() {
     assert_eq!(f.vault().claimable(&1u64), 0);
 }
 
-/// **Overflow safety.** A hostile bound errors with a named contract failure
-/// rather than wrapping into a small or negative premium.
+/// **Overflow safety.** A hostile bound errors (a `premium_overflow` panic)
+/// rather than wrapping into a small or negative premium. The asserts check
+/// only that the call fails, not which message it fails with.
 #[test]
 fn a_hostile_bound_errors_rather_than_wrapping() {
     let f = Fixture::new();
@@ -326,11 +328,12 @@ fn a_hostile_bound_errors_rather_than_wrapping() {
     let hostile2 = i128::MAX / (RATE_BPS * (90 * DAY) as i128) + 1;
     assert!(f.vault().try_quote(&hostile2, &(90 * DAY)).is_err());
 
-    // And a hostile duration, with an ordinary bound.
+    // Both at their maxima. This fails on the rate multiply, before the
+    // duration is used, so it does not exercise a hostile duration on its own.
     assert!(f.vault().try_quote(&i128::MAX, &u64::MAX).is_err());
 
-    // The honest case immediately below the wrap still prices fine, so the
-    // guard is a ceiling and not a blanket refusal.
+    // An honest case far below the wrap — $1M for a year — still prices fine,
+    // so the guard is a ceiling and not a blanket refusal.
     assert!(f.vault().quote(&1_000_000_0000000i128, &(365 * DAY)) > 0);
 }
 
@@ -558,7 +561,7 @@ fn claiming_twice_does_not_pay_twice_and_the_totals_add_up() {
     assert_eq!(f.balance(&f.auditor), pot);
     assert_eq!(f.balance(&f.vault), 0);
 
-    // And a fourth claim after everything is drained pays nothing.
+    // And one more claim after everything is drained pays nothing.
     assert_eq!(f.vault().claim(&1u64), 0);
     assert_eq!(f.balance(&f.auditor), pot);
 }
@@ -709,8 +712,10 @@ fn a_negative_harm_cap_is_rejected() {
     f.vault().forfeit(&1u64, &f.victim, &-1i128);
 }
 
-/// **Only the ChallengeManager can forfeit or terminate.** Anybody else — a
-/// challenger, the victim, even the auditor — is refused.
+/// **Only the ChallengeManager can forfeit or terminate.** Without its
+/// authorization both calls fail. Nobody is authorised here at all, so this
+/// does not try a call signed by some other party, and no premium was paid,
+/// so an authorised call would have returned 0 rather than moved money.
 #[test]
 fn only_the_challenge_manager_may_forfeit_or_terminate() {
     let env = Env::default();
