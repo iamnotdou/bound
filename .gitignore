@@ -38,6 +38,12 @@ contracts/payment-router/test_snapshots/
 # on.
 contracts/premium-vault/test_snapshots/
 
+# The ChallengeManager's batched-settlement tests file 31 claims each against a
+# real token and a stub registry, vault and staking contract: ~1.2 MB of
+# generated JSON that nothing asserts on. Its other per-test snapshots stay
+# committed.
+contracts/challenge-manager/test_snapshots/settlement_tests/
+
 # What a demo run left on-chain, so a later act can pick it up. Local state, but
 # `.expiry-run.json` also carries the generated agent's SECRET key — the run
 # spans days, so unlike `pnpm run demo` it cannot keep the keypair in memory.
