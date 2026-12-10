@@ -13,7 +13,7 @@
 // is idempotent: the SAC id is deterministic and mint just tops balances up.
 //
 // IMPORTANT: this overwrites USDC_ADDRESS with our test SAC, so `pnpm deploy`
-// must be (re-)run afterwards — the contracts bind their token at initialize().
+// must be (re-)run afterwards — the contracts bind their token at construction.
 import { Keypair } from "@stellar/stellar-sdk";
 import { readEnv, writeEnvValues, deployAssetSac, changeTrust, mint, usdc } from "./lib";
 

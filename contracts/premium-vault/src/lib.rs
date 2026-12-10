@@ -93,7 +93,7 @@ pub enum DataKey {
     /// victim, and a hygiene kill's unaccrued remainder go. The fee share is
     /// transferred at payment; the settlement shares are credited to
     /// `TreasuryOwed` and collected with `withdraw_treasury`. Named once
-    /// at `initialize`, with no admin and no setter — the same rule the
+    /// at construction, with no admin and no setter — the same rule the
     /// ChallengeManager's treasury follows, and for the same reason: a mutable
     /// destination for forfeited money is a prize somebody can aim.
     Treasury,
@@ -123,7 +123,11 @@ impl PremiumVault {
     /// does not have, and inventing one in code would be a lie dressed as a
     /// model. When there is real loss data, `rate_bps` is the single number that
     /// changes — at a fresh deployment, since there is no admin.
-    pub fn initialize(
+    ///
+    /// This is the constructor: it runs once, in the same operation that creates
+    /// the contract, so no one can call it ahead of the deployer and name a
+    /// treasury of their own.
+    pub fn __constructor(
         env: Env,
         registry: Address,
         challenge_manager: Address,
@@ -132,9 +136,6 @@ impl PremiumVault {
         rate_bps: i128,
         fee_bps: i128,
     ) {
-        if env.storage().instance().has(&DataKey::Registry) {
-            panic!("already_initialized");
-        }
         if rate_bps < 0 {
             panic!("invalid_rate");
         }

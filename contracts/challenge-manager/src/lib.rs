@@ -1,6 +1,6 @@
 #![no_std]
-// `initialize` takes 9 arguments (`env` plus eight), two over clippy's default
-// threshold of 7. The argument list of a `pub fn` in a #[contractimpl] block is
+// `__constructor` takes 11 arguments (`env` plus ten), four over clippy's
+// default threshold of 7. The argument list of a `pub fn` in a #[contractimpl] block is
 // the contract's on-chain ABI: changing it would change the generated bindings
 // and force a redeploy to a new address. The lint has to be silenced at crate
 // level rather than on the impl block, because #[contractimpl] re-emits the
@@ -125,10 +125,10 @@ pub enum DataKey {
     Token,
     Arbiter,
     /// The PaymentRouter, source of truth for `spent` and `post_expiry_spent`.
-    /// Set once, after initialize — see `set_router`.
+    /// Named once, at construction.
     Router,
-    /// The PremiumVault, source of the step-4 premium forfeiture. Set once,
-    /// after initialize — see `set_premium_vault`.
+    /// The PremiumVault, source of the step-4 premium forfeiture. Named once,
+    /// at construction, or never — see `premium_vault`.
     PremiumVault,
     /// Where unassigned money goes: the slash beyond the assessed victims'
     /// unpaid harm, the predicate group's share of every victim pot, and every
@@ -415,7 +415,23 @@ pub struct ChallengeManager;
 
 #[contractimpl]
 impl ChallengeManager {
-    pub fn initialize(
+    /// Runs once, in the same operation that creates the contract.
+    ///
+    /// Every address this contract trusts is named here and nowhere else: the
+    /// router (which reports `spent`, and so decides which certificates are
+    /// invalid), the premium vault (handed every forfeited premium), the
+    /// arbiter and the treasury. A constructor cannot be front-run: it executes
+    /// inside the deploying operation, and the address it executes at is
+    /// derived from the deployer and a salt, so only the deployer can create
+    /// it. A separate setup call, however it was gated, would be a window in
+    /// which someone else names these. The deploy script precomputes every
+    /// contract's address from its salt, which is how the router and the
+    /// premium vault can be named before they exist.
+    ///
+    /// `premium_vault` is optional so a deployment without the premium economy
+    /// still settles, skipping step 4 — see `premium_vault`. The deploy script
+    /// always passes one.
+    pub fn __constructor(
         env: Env,
         registry: Address,
         auditor_staking: Address,
@@ -425,10 +441,9 @@ impl ChallengeManager {
         arbiter: Address,
         treasury: Address,
         min_stake: i128,
+        router: Address,
+        premium_vault: Option<Address>,
     ) {
-        if env.storage().instance().has(&DataKey::Registry) {
-            panic!("already_initialized");
-        }
         // The arbiter names the victims, and a named victim can receive the
         // auditor's slash (step 3) as well as the reserve and the premium. The
         // treasury receives whatever no victim is owed. One party holding both
@@ -451,10 +466,16 @@ impl ChallengeManager {
             .set(&DataKey::FeeEscrow, &fee_escrow);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::Arbiter, &arbiter);
-        // Named once, at initialize. No admin and no upgrade path: making the
+        // Named once, at construction. No admin and no upgrade path: making the
         // treasury mutable would reopen the prize this whole waterfall exists to
-        // remove.
+        // remove. The router and the premium vault follow the same rule.
         env.storage().instance().set(&DataKey::Treasury, &treasury);
+        env.storage().instance().set(&DataKey::Router, &router);
+        if let Some(premium_vault) = premium_vault {
+            env.storage()
+                .instance()
+                .set(&DataKey::PremiumVault, &premium_vault);
+        }
         env.storage().instance().set(&DataKey::MinStake, &min_stake);
         env.storage().instance().set(&DataKey::BondsHeld, &0i128);
         env.storage()
@@ -463,63 +484,11 @@ impl ChallengeManager {
         Self::bump_instance(&env);
     }
 
-    /// Point this contract at the PaymentRouter.
-    ///
-    /// Separate from `initialize` for one reason: the argument list of a
-    /// `pub fn` in a `#[contractimpl]` block is the contract's ABI, and
-    /// `initialize` already has eight parameters that the deploy script and the
-    /// committed bindings pass positionally. A ninth would break both at
-    /// runtime for no gain, so the wiring is a second one-shot call instead.
-    ///
-    /// **Arbiter-authorized, and settable exactly once.** `initialize` is
-    /// unauthenticated (a known defect, tested as such), and copying that here
-    /// would be materially worse: whoever wins the race to name the router names
-    /// the contract that reports `spent`, and a lying router can invalidate any
-    /// certificate it likes. The arbiter is already a named trusted party at
-    /// `initialize`, so requiring their signature grants no new trust and closes
-    /// the race. There is no re-pointing, for the same reason the treasury
-    /// cannot be re-pointed.
-    pub fn set_router(env: Env, router: Address) {
-        let arbiter: Address = env.storage().instance().get(&DataKey::Arbiter).unwrap();
-        arbiter.require_auth();
-        if env.storage().instance().has(&DataKey::Router) {
-            panic!("router_already_set");
-        }
-        env.storage().instance().set(&DataKey::Router, &router);
-        Self::bump_instance(&env);
-    }
-
     pub fn get_router(env: Env) -> Address {
         env.storage()
             .instance()
             .get(&DataKey::Router)
             .expect("router_not_set")
-    }
-
-    /// Point this contract at the PremiumVault, which owns step 4 of the
-    /// settlement waterfall.
-    ///
-    /// A second one-shot call rather than a tenth `initialize` argument, for
-    /// exactly the reasons spelled out on `set_router`: `initialize`'s argument
-    /// list is the on-chain ABI, the deploy script and the committed bindings
-    /// pass it positionally, and widening it would break both at runtime.
-    ///
-    /// **Arbiter-authorized, and settable exactly once.** The vault named here
-    /// is handed the certificate's forfeited premium and told where to send it,
-    /// so whoever names it can name a contract that keeps the money. The arbiter
-    /// is already a trusted party at `initialize`, so requiring their signature
-    /// grants no new trust and closes the race. There is no re-pointing, for the
-    /// same reason the treasury cannot be re-pointed.
-    pub fn set_premium_vault(env: Env, premium_vault: Address) {
-        let arbiter: Address = env.storage().instance().get(&DataKey::Arbiter).unwrap();
-        arbiter.require_auth();
-        if env.storage().instance().has(&DataKey::PremiumVault) {
-            panic!("premium_vault_already_set");
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::PremiumVault, &premium_vault);
-        Self::bump_instance(&env);
     }
 
     pub fn get_premium_vault(env: Env) -> Address {
@@ -544,8 +513,8 @@ impl ChallengeManager {
             .expect("reserve_vault_not_set")
     }
 
-    /// Whether step 4 is live. False means a deployment that never called
-    /// `set_premium_vault`, in which case settlement silently skips the premium
+    /// Whether step 4 is live. False means a deployment constructed without a
+    /// premium vault, in which case settlement silently skips the premium
     /// step — see `premium_vault`.
     pub fn has_premium_vault(env: Env) -> bool {
         env.storage().instance().has(&DataKey::PremiumVault)
@@ -850,7 +819,7 @@ impl ChallengeManager {
 
     /// Arbiter adjudication: a verdict and a **quantity** on one live claim.
     /// This is an explicit trust assumption; the arbiter is named at
-    /// `initialize`.
+    /// construction.
     ///
     /// It reaches any claim inside an open window, not just `FakeSignature`.
     /// That is what lets `BoundExceeded` and `ExpiredCertificate` — whose
@@ -1985,14 +1954,12 @@ impl ChallengeManager {
 
     /// The PremiumVault, if one was ever wired.
     ///
-    /// Optional rather than `expect`ing, unlike `router()`. A deployment that
-    /// predates the premium economy — or one whose deploy script skipped
-    /// `set_premium_vault` — must still settle, and skipping a step that has no
-    /// money behind it is correct. THE TRAP IS ONE `set_router` DOES NOT HAVE
-    /// (a missing router panics `router_not_set` at the first read): a
-    /// deployment that forgets this wiring looks completely healthy and
-    /// silently settles every challenge without step 4. `has_premium_vault()`
-    /// exists so a deploy check can catch it.
+    /// Optional rather than `expect`ing, unlike `router()`. A deployment
+    /// constructed without the premium economy must still settle, and skipping
+    /// a step that has no money behind it is correct. The trap is that such a
+    /// deployment looks completely healthy and silently settles every challenge
+    /// without step 4, so the deploy script always names a vault, and
+    /// `has_premium_vault()` exists so a deploy check can confirm it.
     fn premium_vault(env: &Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::PremiumVault)
     }
@@ -2537,7 +2504,7 @@ impl ChallengeManager {
     /// nothing to any individual: it credits, and each recipient withdraws for
     /// themselves (`withdraw_payout`), where a failure is theirs alone. The
     /// treasury is credited the same way: it is an arbitrary address named at
-    /// `initialize`, and could be unable to receive just as well.
+    /// construction, and could be unable to receive just as well.
     fn credit(env: &Env, who: &Address, amount: i128) {
         if amount <= 0 {
             return;
@@ -2661,18 +2628,22 @@ mod tests {
         let arbiter = Address::generate(env);
         let treasury = Address::generate(env);
 
-        let contract_id = env.register(ChallengeManager, ());
-        let client = ChallengeManagerClient::new(env, &contract_id);
-        client.initialize(
-            &registry,
-            &auditor_staking,
-            &reserve_vault,
-            &fee_escrow,
-            &token,
-            &arbiter,
-            &treasury,
-            &100_0000000i128, // min stake $100
+        let contract_id = env.register(
+            ChallengeManager,
+            ChallengeManagerArgs::__constructor(
+                &registry,
+                &auditor_staking,
+                &reserve_vault,
+                &fee_escrow,
+                &token,
+                &arbiter,
+                &treasury,
+                &100_0000000i128, // min stake $100
+                &Address::generate(env),
+                &None,
+            ),
         );
+        let client = ChallengeManagerClient::new(env, &contract_id);
         (client, contract_id)
     }
 
@@ -2891,18 +2862,22 @@ mod tests {
             .register_stellar_asset_contract_v2(Address::generate(env))
             .address();
 
-        let contract_id = env.register(ChallengeManager, ());
-        let client = ChallengeManagerClient::new(env, &contract_id);
-        client.initialize(
-            &registry,
-            &Address::generate(env),
-            &vault,
-            &Address::generate(env),
-            &token,
-            &Address::generate(env),
-            &Address::generate(env),
-            &100_0000000i128,
+        let contract_id = env.register(
+            ChallengeManager,
+            ChallengeManagerArgs::__constructor(
+                &registry,
+                &Address::generate(env),
+                &vault,
+                &Address::generate(env),
+                &token,
+                &Address::generate(env),
+                &Address::generate(env),
+                &100_0000000i128,
+                &Address::generate(env),
+                &None,
+            ),
         );
+        let client = ChallengeManagerClient::new(env, &contract_id);
 
         let challenger = Address::generate(env);
         token::StellarAssetClient::new(env, &token).mint(&challenger, &100_0000000i128);
@@ -3166,18 +3141,22 @@ mod tests {
         let token = env
             .register_stellar_asset_contract_v2(Address::generate(&env))
             .address();
-        let contract_id = env.register(ChallengeManager, ());
-        let client = ChallengeManagerClient::new(&env, &contract_id);
-        client.initialize(
-            &registry,
-            &env.register(IdleStakingStub, ()),
-            &env.register(RichVaultStub, ()),
-            &Address::generate(&env),
-            &token,
-            &Address::generate(&env),
-            &Address::generate(&env),
-            &STAKE,
+        let contract_id = env.register(
+            ChallengeManager,
+            ChallengeManagerArgs::__constructor(
+                &registry,
+                &env.register(IdleStakingStub, ()),
+                &env.register(RichVaultStub, ()),
+                &Address::generate(&env),
+                &token,
+                &Address::generate(&env),
+                &Address::generate(&env),
+                &STAKE,
+                &Address::generate(&env),
+                &None,
+            ),
         );
+        let client = ChallengeManagerClient::new(&env, &contract_id);
 
         // The bonds the claims posted, held by the ChallengeManager.
         token::StellarAssetClient::new(&env, &token).mint(&contract_id, &(STAKE * CLAIMS as i128));

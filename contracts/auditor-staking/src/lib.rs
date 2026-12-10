@@ -50,16 +50,16 @@ pub struct AuditorStaking;
 
 #[contractimpl]
 impl AuditorStaking {
-    pub fn initialize(
+    /// Runs once, in the same operation that creates the contract, so no one can
+    /// call it ahead of the deployer and name a ChallengeManager or Registry of
+    /// their own.
+    pub fn __constructor(
         env: Env,
         challenge_manager: Address,
         registry: Address,
         token: Address,
         min_stake: i128,
     ) {
-        if env.storage().instance().has(&DataKey::ChallengeManager) {
-            panic!("already_initialized");
-        }
         env.storage()
             .instance()
             .set(&DataKey::ChallengeManager, &challenge_manager);

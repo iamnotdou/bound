@@ -126,9 +126,8 @@ impl World<'_> {
         let registry = env.register(MockRegistry, ());
         MockRegistryClient::new(&env, &registry).set_cert(&CERT, &operator, &agent, &EXPIRES_AT);
 
-        let router_id = env.register(PaymentRouter, ());
+        let router_id = env.register(PaymentRouter, (&registry, &usdc));
         let router = PaymentRouterClient::new(&env, &router_id);
-        router.initialize(&registry, &usdc);
 
         let w = World {
             env,
@@ -885,13 +884,6 @@ fn an_enrolled_recipients_enrollment_outlives_the_original_ttl() {
     }
     assert_eq!(w.router.balance(&w.agent), 6 * DOLLAR);
     assert_eq!(w.router.float(&CERT), 6 * DOLLAR);
-}
-
-#[test]
-#[should_panic(expected = "already_initialized")]
-fn initialize_is_once_only() {
-    let w = World::new();
-    w.router.initialize(&w.addr(), &w.usdc);
 }
 
 #[test]

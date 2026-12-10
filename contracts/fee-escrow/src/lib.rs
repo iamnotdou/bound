@@ -37,10 +37,9 @@ impl FeeEscrow {
             .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
-    pub fn initialize(env: Env, challenge_manager: Address, token: Address) {
-        if env.storage().instance().has(&DataKey::ChallengeManager) {
-            panic!("already_initialized");
-        }
+    /// Runs once, in the same operation that creates the contract, so no one can
+    /// call it ahead of the deployer and name a ChallengeManager of their own.
+    pub fn __constructor(env: Env, challenge_manager: Address, token: Address) {
         env.storage()
             .instance()
             .set(&DataKey::ChallengeManager, &challenge_manager);
@@ -159,9 +158,8 @@ mod tests {
         let token = Address::generate(&env);
         let auditor = Address::generate(&env);
 
-        let contract_id = env.register(FeeEscrow, ());
+        let contract_id = env.register(FeeEscrow, (&cm, &token));
         let client = FeeEscrowClient::new(&env, &contract_id);
-        client.initialize(&cm, &token);
 
         // Set `Released` directly, with a non-zero amount. (A real release
         // also zeroes the amount; the `Released` check fires first either way.)
@@ -186,9 +184,8 @@ mod tests {
         let token = Address::generate(&env);
         let auditor = Address::generate(&env);
 
-        let contract_id = env.register(FeeEscrow, ());
+        let contract_id = env.register(FeeEscrow, (&cm, &token));
         let client = FeeEscrowClient::new(&env, &contract_id);
-        client.initialize(&cm, &token);
 
         // Set auditor but leave the amount at 0 — the state a zero-amount
         // deposit leaves. Before any deposit at all `Auditor` is unset, and
@@ -227,8 +224,7 @@ mod tests {
         let sac = token::StellarAssetClient::new(&env, &token);
         sac.mint(&operator, &(FEE * 2));
         sac.mint(&stranger, &FEE);
-        let escrow = env.register(FeeEscrow, ());
-        FeeEscrowClient::new(&env, &escrow).initialize(&Address::generate(&env), &token);
+        let escrow = env.register(FeeEscrow, (Address::generate(&env), &token));
         World {
             env,
             escrow,

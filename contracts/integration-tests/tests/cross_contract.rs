@@ -15,12 +15,12 @@
 use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
-    token, Address, Env, IntoVal, Symbol, TryFromVal,
+    token, Address, Env, IntoVal, Symbol, TryFromVal, Val, Vec,
 };
 
 use auditor_staking::{AuditorStaking, AuditorStakingClient};
 use challenge_manager::{
-    ChallengeManager, ChallengeManagerClient, ProofType, Verdict as CmVerdict,
+    ChallengeManager, ChallengeManagerArgs, ChallengeManagerClient, ProofType, Verdict as CmVerdict,
 };
 use fee_escrow::{FeeEscrow, FeeEscrowClient};
 use payment_router::{PaymentRouter, PaymentRouterClient};
@@ -134,50 +134,61 @@ impl BoundWorld {
             .register_stellar_asset_contract_v2(token_admin.clone())
             .address();
 
-        // Register first, initialize second: registry and challenge-manager
-        // each need the other's address, so every id must exist up front.
-        let registry = env.register(Registry, ());
-        let vault = env.register(ReserveVault, ());
-        let staking = env.register(AuditorStaking, ());
-        let escrow = env.register(FeeEscrow, ());
-        let challenge_manager = env.register(ChallengeManager, ());
-        let router = env.register(PaymentRouter, ());
-        let premium_vault = env.register(PremiumVault, ());
+        // Every address first, then each contract constructed at its own.
+        // Registry and ChallengeManager each need the other's address, and a
+        // constructor runs at registration, so the ids have to exist before
+        // any contract does. This is the deploy script's shape too: it
+        // derives every address from the deployer and a salt, then deploys
+        // each contract with its constructor arguments in one operation.
+        let registry = Address::generate(&env);
+        let vault = Address::generate(&env);
+        let staking = Address::generate(&env);
+        let escrow = Address::generate(&env);
+        let challenge_manager = Address::generate(&env);
+        let router = Address::generate(&env);
+        let premium_vault = Address::generate(&env);
 
-        RegistryClient::new(&env, &registry).initialize(&challenge_manager, &staking);
-        ReserveVaultClient::new(&env, &vault).initialize(&registry, &challenge_manager, &token);
-        AuditorStakingClient::new(&env, &staking).initialize(
-            &challenge_manager,
-            &registry,
-            &token,
-            &MIN_AUDITOR_STAKE,
-        );
-        FeeEscrowClient::new(&env, &escrow).initialize(&challenge_manager, &token);
-        PaymentRouterClient::new(&env, &router).initialize(&registry, &token);
-        PremiumVaultClient::new(&env, &premium_vault).initialize(
-            &registry,
-            &challenge_manager,
-            &token,
-            &treasury,
-            &RATE_BPS,
-            &PREMIUM_FEE_BPS,
-        );
-        ChallengeManagerClient::new(&env, &challenge_manager).initialize(
-            &registry,
-            &staking,
+        env.register_at(&registry, Registry, (&challenge_manager, &staking));
+        env.register_at(
             &vault,
-            &escrow,
-            &token,
-            &arbiter,
-            &treasury,
-            &MIN_CHALLENGE_STAKE,
+            ReserveVault,
+            (&registry, &challenge_manager, &token),
         );
-        // The router is wired in a second, arbiter-authorized one-shot call
-        // rather than as a ninth `initialize` argument — see `set_router`.
-        ChallengeManagerClient::new(&env, &challenge_manager).set_router(&router);
-        // Same shape, same trap: step 4 of the waterfall is silently skipped on
-        // a deployment that never makes this call.
-        ChallengeManagerClient::new(&env, &challenge_manager).set_premium_vault(&premium_vault);
+        env.register_at(
+            &staking,
+            AuditorStaking,
+            (&challenge_manager, &registry, &token, MIN_AUDITOR_STAKE),
+        );
+        env.register_at(&escrow, FeeEscrow, (&challenge_manager, &token));
+        env.register_at(&router, PaymentRouter, (&registry, &token));
+        env.register_at(
+            &premium_vault,
+            PremiumVault,
+            (
+                &registry,
+                &challenge_manager,
+                &token,
+                &treasury,
+                RATE_BPS,
+                PREMIUM_FEE_BPS,
+            ),
+        );
+        env.register_at(
+            &challenge_manager,
+            ChallengeManager,
+            ChallengeManagerArgs::__constructor(
+                &registry,
+                &staking,
+                &vault,
+                &escrow,
+                &token,
+                &arbiter,
+                &treasury,
+                &MIN_CHALLENGE_STAKE,
+                &router,
+                &Some(premium_vault.clone()),
+            ),
+        );
 
         let world = Self {
             env,
@@ -1579,44 +1590,84 @@ fn defect_publish_overwrites_agent_mapping_without_agent_consent() {
     );
 }
 
-/// KNOWN DEFECT (v2): `initialize()` on every contract has no `require_auth`.
-/// Whoever submits the first transaction after deployment owns the wiring.
-/// Deployment is not bundled either: `scripts/deploy-all.ts` deploys every
-/// contract first and initializes them in a separate, later phase, so only
-/// timing protects the wiring in between.
+/// Call `func` on `contract` by name and expect it to fail.
 ///
-/// v2 must take an admin address and `require_auth` it.
+/// By name, because the generated clients no longer have these methods at all —
+/// that is the compile-time half of the check. From here a missing function
+/// and a refused call look alike: `try_call` narrows every host error to
+/// `Error(Context, InvalidAction)`. So each caller also reads back the state
+/// the call would have written, with every signature mocked, which is what
+/// tells "nothing to call" apart from "a call that happened to be refused".
+fn assert_no_entry_point(w: &BoundWorld, contract: &Address, func: &str, args: Vec<Val>) {
+    let got = w.env.try_invoke_contract::<Val, soroban_sdk::Error>(
+        contract,
+        &Symbol::new(&w.env, func),
+        args,
+    );
+    assert!(
+        got.is_err(),
+        "`{func}` is callable after deployment: {got:?}"
+    );
+}
+
+/// Closed: every contract used to take its wiring in an unauthenticated
+/// `initialize()`, which the deploy script called in a separate phase after
+/// deploying everything, so whoever submitted it first owned the wiring. The
+/// ChallengeManager's router and premium vault were named by two more
+/// post-deploy calls. All of it is now constructor arguments: a constructor runs
+/// inside the operation that creates the contract, at an address only the
+/// deployer can create, so there is no setup call left for anyone to win.
+///
+/// The old calls are made with the old argument lists and every signature
+/// mocked, and each one fails; the wiring the constructors were given is what
+/// is read back. `the_premium_vault_is_named_at_construction_and_never_re_pointed`
+/// is the case where the old setter would have succeeded.
 #[test]
-fn defect_initialize_requires_no_authorization() {
-    let env = Env::default();
-    let anyone = Address::generate(&env);
-    let token = env
-        .register_stellar_asset_contract_v2(anyone.clone())
-        .address();
+fn no_contract_has_a_setup_call_left_to_front_run() {
+    let w = BoundWorld::new();
+    let env = &w.env;
+    let anyone = Address::generate(env);
+    let a = || anyone.clone();
 
-    let registry = env.register(Registry, ());
-    let staking = env.register(AuditorStaking, ());
-
-    // No `mock_all_auths`, no signature of any kind — and it still succeeds.
-    env.set_auths(&[]);
-    RegistryClient::new(&env, &registry).initialize(&anyone, &staking);
-    AuditorStakingClient::new(&env, &staking).initialize(
-        &anyone,
-        &registry,
-        &token,
-        &MIN_AUDITOR_STAKE,
+    assert_no_entry_point(&w, &w.registry, "initialize", (a(), a()).into_val(env));
+    assert_no_entry_point(&w, &w.vault, "initialize", (a(), a(), a()).into_val(env));
+    assert_no_entry_point(
+        &w,
+        &w.staking,
+        "initialize",
+        (a(), a(), a(), MIN_AUDITOR_STAKE).into_val(env),
+    );
+    assert_no_entry_point(&w, &w.escrow, "initialize", (a(), a()).into_val(env));
+    assert_no_entry_point(&w, &w.router, "initialize", (a(), a()).into_val(env));
+    assert_no_entry_point(
+        &w,
+        &w.premium_vault,
+        "initialize",
+        (a(), a(), a(), a(), RATE_BPS, PREMIUM_FEE_BPS).into_val(env),
+    );
+    assert_no_entry_point(
+        &w,
+        &w.challenge_manager,
+        "initialize",
+        (a(), a(), a(), a(), a(), a(), a(), MIN_CHALLENGE_STAKE).into_val(env),
+    );
+    assert_no_entry_point(&w, &w.challenge_manager, "set_router", (a(),).into_val(env));
+    assert_no_entry_point(
+        &w,
+        &w.challenge_manager,
+        "set_premium_vault",
+        (a(),).into_val(env),
     );
 
-    // Re-initialization is the only guard, and it is first-come-first-served.
-    assert!(RegistryClient::new(&env, &registry)
-        .try_initialize(&anyone, &staking)
-        .is_err());
+    assert_eq!(w.cm().get_router(), w.router);
+    assert_eq!(w.cm().get_premium_vault(), w.premium_vault);
+    assert_eq!(w.cm().get_reserve_vault(), w.vault);
 }
 
 /// KNOWN DEFECT (v2), and one half that is now closed:
 ///
 /// 1. Still open: `ChallengeManager` stores the FeeEscrow address at
-///    `initialize()` and then never calls it. `settle_fraud` does not invoke
+///    construction and then never calls it. `settle_fraud` does not invoke
 ///    `slash_to_challenger`, so a proven-fraudulent auditor still keeps the
 ///    audit fee the operator paid them.
 /// 2. Closed: `FeeEscrow` is a single-use escrow. It used to accept a second
@@ -3218,38 +3269,21 @@ fn an_unruled_fake_signature_claim_fails_and_forfeits_its_bond() {
     assert_auditor_untouched(&w);
 }
 
-/// The router is named once, by the arbiter, and can never be re-pointed. A
-/// lying router could invalidate any certificate it liked, so the race that an
-/// unauthenticated setter would create is closed by requiring the arbiter's
-/// signature — unlike the treasury, which is named in the unauthenticated
-/// `initialize` — and, like the treasury, it can never be re-pointed.
+/// The router is named once, at construction, and can never be re-pointed. A
+/// lying router could invalidate any certificate it liked, so there is no
+/// setter for anyone to race — not even one gated on the arbiter — and, like
+/// the treasury, it is fixed for the life of the deployment.
 #[test]
-fn the_router_is_set_once_and_only_by_the_arbiter() {
+fn the_router_is_named_at_construction_and_never_re_pointed() {
     let (w, _) = predicate_world(SMALL_BOUND);
     assert_eq!(w.cm().get_router(), w.router);
-
-    // Already set — even the arbiter cannot re-point it.
-    assert!(w.cm().try_set_router(&w.challenger).is_err());
-    assert_eq!(w.cm().get_router(), w.router);
-
-    // And on a fresh, unwired ChallengeManager, a stranger cannot claim it.
-    let fresh = w.env.register(ChallengeManager, ());
-    let cm = ChallengeManagerClient::new(&w.env, &fresh);
-    cm.initialize(
-        &w.registry,
-        &w.staking,
-        &w.vault,
-        &w.escrow,
-        &w.token,
-        &w.arbiter,
-        &w.treasury,
-        &MIN_CHALLENGE_STAKE,
+    assert_no_entry_point(
+        &w,
+        &w.challenge_manager,
+        "set_router",
+        (w.challenger.clone(),).into_val(&w.env),
     );
-    w.env.set_auths(&[]);
-    assert!(cm.try_set_router(&w.router).is_err());
-    w.mock_all_auths();
-    cm.set_router(&w.router);
-    assert_eq!(cm.get_router(), w.router);
+    assert_eq!(w.cm().get_router(), w.router);
 }
 
 // ---------------------------------------------------------------------------
@@ -3649,39 +3683,51 @@ fn coverage_is_bought_once_and_only_for_an_attested_certificate() {
     assert_eq!(w.balance(&w.operator), FUNDING - PREMIUM);
 }
 
-/// The premium vault is named once, by the arbiter, and can never be re-pointed
-/// — the same rule `set_router` follows, for the same reason: whoever names it
-/// names the contract that is handed the forfeited premium and told where to
-/// send it.
+/// The premium vault is named once, at construction, and can never be
+/// re-pointed — the same rule the router follows, for the same reason: whoever
+/// names it names the contract that is handed the forfeited premium and told
+/// where to send it.
 #[test]
-fn the_premium_vault_is_set_once_and_only_by_the_arbiter() {
+fn the_premium_vault_is_named_at_construction_and_never_re_pointed() {
     let w = BoundWorld::new();
     assert!(w.cm().has_premium_vault());
     assert_eq!(w.cm().get_premium_vault(), w.premium_vault);
-
-    // Already set — even the arbiter cannot re-point it.
-    assert!(w.cm().try_set_premium_vault(&w.challenger).is_err());
+    assert_no_entry_point(
+        &w,
+        &w.challenge_manager,
+        "set_premium_vault",
+        (w.challenger.clone(),).into_val(&w.env),
+    );
     assert_eq!(w.cm().get_premium_vault(), w.premium_vault);
 
-    // On a fresh, unwired ChallengeManager a stranger cannot claim it…
-    let fresh = w.env.register(ChallengeManager, ());
-    let cm = ChallengeManagerClient::new(&w.env, &fresh);
-    cm.initialize(
-        &w.registry,
-        &w.staking,
-        &w.vault,
-        &w.escrow,
-        &w.token,
-        &w.arbiter,
-        &w.treasury,
-        &MIN_CHALLENGE_STAKE,
+    // A ChallengeManager constructed without one has none, for good: step 4
+    // is skipped on every settlement, and nothing can add a vault later. The
+    // old arbiter-gated setter would have succeeded here, with every signature
+    // mocked as it is; now there is nothing to call.
+    let bare = w.env.register(
+        ChallengeManager,
+        ChallengeManagerArgs::__constructor(
+            &w.registry,
+            &w.staking,
+            &w.vault,
+            &w.escrow,
+            &w.token,
+            &w.arbiter,
+            &w.treasury,
+            &MIN_CHALLENGE_STAKE,
+            &w.router,
+            &None,
+        ),
     );
-    assert!(!cm.has_premium_vault());
-    w.env.set_auths(&[]);
-    assert!(cm.try_set_premium_vault(&w.premium_vault).is_err());
-    w.mock_all_auths();
-    cm.set_premium_vault(&w.premium_vault);
-    assert_eq!(cm.get_premium_vault(), w.premium_vault);
+    let bare_cm = ChallengeManagerClient::new(&w.env, &bare);
+    assert!(!bare_cm.has_premium_vault());
+    assert_no_entry_point(
+        &w,
+        &bare,
+        "set_premium_vault",
+        (w.premium_vault.clone(),).into_val(&w.env),
+    );
+    assert!(!bare_cm.has_premium_vault());
 }
 
 /// Only the ChallengeManager can forfeit or terminate a coverage. A challenger,

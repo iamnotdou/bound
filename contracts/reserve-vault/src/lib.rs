@@ -49,10 +49,10 @@ pub struct ReserveVault;
 
 #[contractimpl]
 impl ReserveVault {
-    pub fn initialize(env: Env, registry: Address, challenge_manager: Address, token: Address) {
-        if env.storage().instance().has(&DataKey::Registry) {
-            panic!("already_initialized");
-        }
+    /// Runs once, in the same operation that creates the contract, so no one can
+    /// call it ahead of the deployer and name a Registry or ChallengeManager of
+    /// their own.
+    pub fn __constructor(env: Env, registry: Address, challenge_manager: Address, token: Address) {
         // The vault owns no operator of its own. Every certificate names its own
         // operator in the Registry, and that is the only address allowed to fund
         // or reclaim that certificate's reserve.
@@ -465,9 +465,8 @@ mod tests {
         let cm = Address::generate(env);
         let token = Address::generate(env);
         let registry_id = env.register(MockRegistry, ());
-        let contract_id = env.register(ReserveVault, ());
+        let contract_id = env.register(ReserveVault, (&registry_id, &cm, &token));
         let client = ReserveVaultClient::new(env, &contract_id);
-        client.initialize(&registry_id, &cm, &token);
         (client, MockRegistryClient::new(env, &registry_id), cm)
     }
 
@@ -483,17 +482,6 @@ mod tests {
         assert_eq!(client.get_balance(&1u64), 0);
         assert_eq!(client.get_balance(&2u64), 0);
         assert!(!client.is_locked(&1u64));
-    }
-
-    #[test]
-    #[should_panic(expected = "already_initialized")]
-    fn test_double_initialize_panics() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let (client, _registry, cm) = setup(&env);
-
-        let token = Address::generate(&env);
-        client.initialize(&cm, &cm, &token); // should panic
     }
 
     #[test]
@@ -526,9 +514,8 @@ mod tests {
         });
         let token = env.register(MockToken, ());
         let registry_id = env.register(MockRegistry, ());
-        let contract_id = env.register(ReserveVault, ());
+        let contract_id = env.register(ReserveVault, (&registry_id, &cm, &token));
         let client = ReserveVaultClient::new(env, &contract_id);
-        client.initialize(&registry_id, &cm, &token);
         (
             client,
             MockRegistryClient::new(env, &registry_id),

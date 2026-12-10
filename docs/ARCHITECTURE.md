@@ -71,8 +71,8 @@ graph TB
   CM --> AS
   CM --> RV
   CM --> FE
-  CM -. "set_router (one-shot)" .-> PR
-  CM -. "set_premium_vault (one-shot)" .-> PV
+  CM --> PR
+  CM --> PV
   PR --> REG
   PV --> REG
   PV --> CM

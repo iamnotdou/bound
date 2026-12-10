@@ -174,10 +174,9 @@ impl PaymentRouter {
     // Setup
     // -----------------------------------------------------------------------
 
-    pub fn initialize(env: Env, registry: Address, token: Address) {
-        if env.storage().instance().has(&DataKey::Registry) {
-            panic!("already_initialized");
-        }
+    /// Runs once, in the same operation that creates the contract, so no one can
+    /// call it ahead of the deployer and name a Registry of their own.
+    pub fn __constructor(env: Env, registry: Address, token: Address) {
         env.storage().instance().set(&DataKey::Registry, &registry);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::Supply, &0i128);
