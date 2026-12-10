@@ -115,7 +115,7 @@ function describe(op: Op): string | null {
     case "challenge":
       return `Challenge filed — proof type ${proofOf(op)}, bond ${usd(op.args[4])}`;
     case "close_window":
-      return "Claim window closed — every admitted claim settled at once, with no arbiter";
+      return "Claim window settlement step — anyone may call it, no arbiter in the path";
     case "resolve_by_arbiter":
       return "Arbiter resolution (FakeSignature path)";
     case "transfer":
@@ -371,7 +371,7 @@ ${pending()}
   console.log(`wrote ${OUT_PATH}`);
   console.log(`  ${ops.length} contract calls across ${accounts.size} accounts`);
   console.log(`  BoundExceeded: ${boundExceeded.length}  ExpiredCertificate: ${expired.length}`);
-  console.log(`  InsufficientReserve: ${insufficient.length}  settlements: ${settled.length}`);
+  console.log(`  InsufficientReserve: ${insufficient.length}  settlement steps: ${settled.length}`);
 }
 
 function pending(): string {
