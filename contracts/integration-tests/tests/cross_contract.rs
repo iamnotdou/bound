@@ -455,8 +455,9 @@ impl BoundWorld {
     /// Close the claim window this challenge belongs to, and settle it.
     ///
     /// DESIGN-V2 §1 replaced per-challenge resolution with a per-certificate
-    /// claim window, so "resolving" is now: wait out the window, then close it
-    /// once over every claim it admitted. The ledger clock is moved to the
+    /// claim window, so "resolving" is now: wait out the window, then settle
+    /// it once over every claim it admitted (in stepped calls; see
+    /// `settle_window`). The ledger clock is moved to the
     /// close instant, which is where the extra 72 hours in most of these tests
     /// comes from.
     ///
@@ -470,8 +471,24 @@ impl BoundWorld {
         self.settle_window(cert_id);
     }
 
-    /// Advance to the window's close and settle. Permissionless: any address
-    /// may make this call, and here the test harness makes it.
+    /// Advance to the window's close and settle it completely, then collect
+    /// every payout it credited. Permissionless: any address may make the
+    /// `close_window` calls, and here the test harness makes them.
+    ///
+    /// Settlement is STEPPED: each `close_window` call runs one step (scan,
+    /// price, pay, finish — the scan and pay passes visit at most 7 claims per
+    /// call), so a one-claim window takes four calls. The window is settled
+    /// only once `window_closes_at` reads 0. Until then the certificate stays
+    /// frozen and verdicts may still read `Pending`.
+    ///
+    /// Settlement is also PULL: it moves no token to any individual — not a
+    /// returned bond, a fee, a bounty, a victim's compensation, nor the
+    /// treasury's share. It credits `payout_of(addr)`, and the money stays in
+    /// the ChallengeManager until its owner calls `withdraw_payout`. This
+    /// helper withdraws for every actor the harness knows (`collect_all`), so
+    /// that a test's token-balance assertions read as "after settlement and
+    /// collection". A test that cares about what is owed but not yet collected
+    /// steps the window itself and reads `payout_of`.
     fn settle_window(&self, cert_id: u64) {
         let closes_at = self.cm().window_closes_at(&cert_id);
         if closes_at == 0 {
@@ -480,7 +497,60 @@ impl BoundWorld {
         if self.env.ledger().timestamp() < closes_at {
             self.set_time(closes_at);
         }
-        self.cm().close_window(&cert_id);
+        self.step_until_settled(cert_id, |w| w.cm().close_window(&cert_id));
+        self.collect_all();
+    }
+
+    /// The arbiter's early close, run to completion, then collected. The first
+    /// call must be `close_window_early` (that is where the arbiter's authority
+    /// and the live-claim rail are checked); a settlement under way may then be
+    /// continued by anyone through `close_window`, at any time.
+    fn close_early(&self, challenge_id: u64) {
+        let cert_id = self.cm().get_challenge(&challenge_id).cert_id;
+        self.cm().close_window_early(&challenge_id);
+        self.step_until_settled(cert_id, |w| w.cm().close_window(&cert_id));
+        self.collect_all();
+    }
+
+    /// Call `step` until the window on `cert_id` is gone, with a guard so a
+    /// settlement that never finishes fails the test rather than hanging it.
+    fn step_until_settled(&self, cert_id: u64, step: impl Fn(&Self)) {
+        let mut calls = 0u32;
+        while self.cm().window_closes_at(&cert_id) != 0 {
+            assert!(calls < 1_000, "settlement did not finish in 1,000 steps");
+            step(self);
+            calls += 1;
+        }
+    }
+
+    /// Withdraw whatever settlement credited to `who`. `withdraw_payout`
+    /// needs `who`'s own authorization, which the blanket auth mock supplies.
+    fn collect(&self, who: &Address) -> i128 {
+        if self.cm().payout_of(who) > 0 {
+            self.cm().withdraw_payout(who)
+        } else {
+            0
+        }
+    }
+
+    /// `collect` for every actor the harness knows. Addresses a test generates
+    /// itself (sybils, say) must be collected by that test.
+    fn collect_all(&self) {
+        for who in [
+            &self.operator,
+            &self.operator2,
+            &self.agent,
+            &self.agent2,
+            &self.auditor,
+            &self.challenger,
+            &self.victim,
+            &self.challenger2,
+            &self.victim2,
+            &self.arbiter,
+            &self.treasury,
+        ] {
+            self.collect(who);
+        }
     }
 
     fn verdict_of(&self, challenge_id: u64) -> CmVerdict {
@@ -3109,11 +3179,12 @@ fn the_arbiter_still_slashes_the_same_breach_when_it_states_harm() {
 }
 
 /// `FakeSignature` leaves no on-chain trace, so it is filed un-adjudicated and
-/// waits for the arbiter. If the arbiter never rules, closing the window
-/// returns the bond in full rather than forfeiting it: a claim nobody judged is
-/// not a claim the challenger got wrong.
+/// waits for the arbiter. If the arbiter never rules, the claim settles as
+/// `ChallengeFails` and its bond is FORFEITED to the bounty pool: a claim
+/// nobody upheld is a claim that failed. (It used to settle `Unadjudicated`
+/// with the bond refunded, which made holding a window open free.)
 #[test]
-fn fake_signature_still_needs_the_arbiter() {
+fn an_unruled_fake_signature_claim_fails_and_forfeits_its_bond() {
     let (w, cert_id) = predicate_world(SMALL_BOUND);
     let before = w.balance(&w.challenger);
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
@@ -3124,10 +3195,21 @@ fn fake_signature_still_needs_the_arbiter() {
 
     w.settle_window(cert_id);
 
-    assert!(w.verdict_of(id) == CmVerdict::Unadjudicated);
-    assert_eq!(w.balance(&w.challenger), before);
+    assert!(w.verdict_of(id) == CmVerdict::ChallengeFails);
+    // The $100 bond is gone from the challenger and nothing was credited back.
+    assert_eq!(w.balance(&w.challenger), before - MIN_CHALLENGE_STAKE);
+    assert_eq!(w.cm().payout_of(&w.challenger), 0);
+    // It sits in the ChallengeManager as forfeited surplus: no longer a bond
+    // owed back (bonds held 0), so it is the whole bounty pool — $100.
+    assert_eq!(w.cm().get_bonds_held(), 0);
+    assert_eq!(w.balance(&w.challenge_manager), MIN_CHALLENGE_STAKE);
+    assert_eq!(w.cm().get_bounty_pool(), MIN_CHALLENGE_STAKE);
     // The certificate survives — nothing was ever proven against it.
     assert!(!w.cm().is_settled(&cert_id));
+    assert_eq!(
+        w.registry().get_certificate(&cert_id).status,
+        CertStatus::Verified
+    );
     assert_auditor_untouched(&w);
 }
 
@@ -4012,7 +4094,7 @@ fn a_claim_filed_after_the_window_closes_is_rejected() {
     assert_eq!(w.cm().get_window(&cert_id).unwrap().claims.len(), 2);
 
     // And once it is settled, no further claim may ever open a second window.
-    w.cm().close_window(&cert_id);
+    w.settle_window(cert_id);
     assert!(w.verdict_of(inside) == CmVerdict::ChallengeWins);
     assert!(w.cm().is_settled(&cert_id));
     assert!(w
@@ -4076,7 +4158,20 @@ fn an_open_window_freezes_the_reserve_and_the_allocation_past_expiry() {
     assert!(w.vault().try_release_to_operator(&cert_id).is_err());
     assert!(w.staking().try_release_allocation(&cert_id).is_err());
 
+    // Nor is the first `close_window` call: settlement is stepped, and a
+    // one-claim window takes four calls (scan, price, pay, finish). Until the
+    // last one the certificate stays frozen; the verdict is written by the
+    // third (pay), so it already reads `Cured` while the freeze still holds.
+    for _ in 0..3 {
+        w.cm().close_window(&cert_id);
+        assert!(w.cm().window_closes_at(&cert_id) != 0);
+        assert!(w.registry().is_frozen(&cert_id));
+        assert!(w.vault().try_release_to_operator(&cert_id).is_err());
+        assert!(w.staking().try_release_allocation(&cert_id).is_err());
+    }
+    assert!(w.verdict_of(id) == CmVerdict::Cured);
     w.cm().close_window(&cert_id);
+    assert_eq!(w.cm().window_closes_at(&cert_id), 0);
     assert!(w.verdict_of(id) == CmVerdict::Cured);
     assert!(!w.registry().is_frozen(&cert_id));
 
@@ -4366,7 +4461,7 @@ fn an_arbiter_rejection_closes_a_lone_claim_window_immediately() {
     w.cm()
         .resolve_by_arbiter(&id, &false, &0i128, &w.cm().get_challenge(&id).victim);
     assert!(!w.registry().is_frozen(&cert_id));
-    w.cm().close_window_early(&id);
+    w.close_early(id);
     assert_eq!(w.env.ledger().timestamp(), opened_at);
 
     // The window is gone, and no freeze was ever taken.
@@ -4439,7 +4534,7 @@ fn an_arbiter_rejection_cannot_cut_short_a_window_holding_a_live_claim() {
     // At the real close the honest claim settles IN FULL against the operator's
     // own reserve, and the griefer's bond is forfeited.
     w.set_time(closes_at);
-    w.cm().close_window(&cert_id);
+    w.settle_window(cert_id);
 
     let harm = RESERVE_CLAIM - deposit; // the $100 shortfall
     assert!(w.verdict_of(honest) == CmVerdict::ChallengeWins);
@@ -4487,7 +4582,7 @@ fn an_unruled_claim_keeps_the_window_open() {
     // Once `b` is rejected as well, either rejected claim opens the door.
     w.cm()
         .resolve_by_arbiter(&b, &false, &0i128, &w.cm().get_challenge(&b).victim);
-    w.cm().close_window_early(&b);
+    w.close_early(b);
     assert!(!w.registry().is_frozen(&cert_id));
     assert!(w.verdict_of(a) == CmVerdict::ChallengeFails);
     assert!(w.verdict_of(b) == CmVerdict::ChallengeFails);
@@ -4577,7 +4672,7 @@ fn collateral_unwinds_normally_after_an_early_close() {
     let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
     w.cm()
         .resolve_by_arbiter(&id, &false, &0i128, &w.cm().get_challenge(&id).victim);
-    w.cm().close_window_early(&id);
+    w.close_early(id);
 
     // The Registry's settlement deadline is back to the ordinary one — the
     // window's close is no longer extending it.
@@ -4748,7 +4843,7 @@ fn a_window_opened_before_the_deadline_still_admits_claims_and_settles() {
     let second = assessed_claim(&w, cert_id, &w.challenger2, &w.victim2, 50_0000000);
 
     w.set_time(closes_at);
-    w.cm().close_window(&cert_id);
+    w.settle_window(cert_id);
 
     // Both admitted, and settlement ran once over the pair.
     assert!(w.verdict_of(first) == CmVerdict::ChallengeWins);
@@ -4839,6 +4934,10 @@ fn sybil_claims_dilute_an_honest_victim_and_every_sybil_bond_comes_back() {
     let fee_pool = (assessed + shortfall) * CHALLENGER_FEE_BPS / 10_000;
     let sybil_fee = fee_pool * (shortfall / 3) / (assessed + shortfall);
     for s in sybils.iter() {
+        // Settlement credits, it does not push; the harness's `collect_all`
+        // does not know these addresses, so each sybil withdraws its own.
+        assert_eq!(w.cm().payout_of(s), MIN_CHALLENGE_STAKE + sybil_fee);
+        assert_eq!(w.collect(s), MIN_CHALLENGE_STAKE + sybil_fee);
         assert_eq!(w.balance(s), MIN_CHALLENGE_STAKE + sybil_fee);
         // And nothing of the victim pool: not one stroop of compensation.
         assert!(w.balance(s) < MIN_CHALLENGE_STAKE + assessed);
@@ -4899,7 +4998,7 @@ fn a_predicate_proof_pays_no_victim_and_draws_the_reserve_to_the_treasury() {
 /// filing the way a false `InsufficientReserve` claim is. It opened a window and
 /// FROZE the certificate — no attestation, no reserve withdrawal, no allocation
 /// release. If the arbiter then never ruled, the close took the `Unadjudicated`
-/// branch, which returns the bond **in full**. DESIGN-V2 §10 priced this surface
+/// branch, which returned the bond **in full**. DESIGN-V2 §10 priced this surface
 /// at "one minimum bond for three days of frozen reserve and allocation"; the
 /// real price was gas plus 72 hours of float, repeatable in 72-hour blocks.
 /// `close_window_early` was the mitigation §10 chose and it needs the arbiter to
@@ -4914,21 +5013,23 @@ fn a_predicate_proof_pays_no_victim_and_draws_the_reserve_to_the_treasury() {
 ///
 /// The alternative — a higher bond for arbiter-gated proof types — was rejected
 /// twice over: it prices the grief rather than removing it, and on this attack
-/// the lever does not even connect, because `Unadjudicated` refunds the bond.
+/// the lever did not even connect, because `Unadjudicated` refunded the bond.
 /// Raising it would raise the griefer's float, not their cost.
 ///
-/// **`Unadjudicated` still refunds in full**, and that is now a decision rather
-/// than a leak: a claimant whose arbiter never ruled did nothing wrong, and with
-/// the freeze gone their refund costs the protocol nothing.
+/// **And the refund is gone too.** `Unadjudicated` is no longer produced: a claim
+/// the arbiter never ruled on settles `ChallengeFails` and its bond is
+/// forfeited to the bounty pool, so each 72-hour block now costs the griefer a
+/// minimum bond as well as buying nothing.
 ///
 /// This test walks the same two cycles and asserts the collateral was free the
-/// whole time. The name is the attack's: what is asserted is that the
-/// certificate is never frozen.
+/// whole time and that each cycle cost the challenger their bond. (Renamed
+/// from `an_ignored_fake_signature_claim_freezes_the_certificate_and_refunds_the_bond`,
+/// the attack's name, which asserted the opposite on both counts.)
 #[test]
-fn an_ignored_fake_signature_claim_freezes_the_certificate_and_refunds_the_bond() {
+fn an_ignored_fake_signature_claim_freezes_nothing_and_forfeits_its_bond() {
     let (w, cert_id) = window_world(RESERVE_CLAIM);
 
-    for _ in 0..2 {
+    for cycle in 1..=2i128 {
         let id = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
 
         // THE ATTACK IS GONE: the window is open, and the certificate is not
@@ -4941,18 +5042,23 @@ fn an_ignored_fake_signature_claim_freezes_the_certificate_and_refunds_the_bond(
         );
 
         // The arbiter still never rules, so `close_window_early` is still
-        // unavailable and the full 72 hours still runs. It simply costs the
-        // operator and the auditor nothing to wait it out.
+        // unavailable and the full 72 hours still runs. It costs the operator
+        // and the auditor nothing to wait it out.
         assert!(w.cm().try_close_window_early(&id).is_err());
         w.settle_window(cert_id);
 
-        // The bond still comes back in full — deliberately. A claim nobody
-        // judged is not a claim the challenger got wrong, and now that the claim
-        // froze nothing, refunding it gives the griefer nothing either.
-        assert!(w.verdict_of(id) == CmVerdict::Unadjudicated);
-        assert_eq!(w.balance(&w.challenger), FUNDING);
+        // The unruled claim FAILS and its bond is forfeited: after `cycle`
+        // cycles the challenger is out `cycle` × $100, all of it sitting in the
+        // ChallengeManager as bounty pool (bonds held 0, nothing credited).
+        assert!(w.verdict_of(id) == CmVerdict::ChallengeFails);
+        assert_eq!(
+            w.balance(&w.challenger),
+            FUNDING - cycle * MIN_CHALLENGE_STAKE
+        );
+        assert_eq!(w.cm().payout_of(&w.challenger), 0);
         assert_eq!(w.cm().get_bonds_held(), 0);
-        assert_eq!(w.balance(&w.challenge_manager), 0);
+        assert_eq!(w.balance(&w.challenge_manager), cycle * MIN_CHALLENGE_STAKE);
+        assert_eq!(w.cm().get_bounty_pool(), cycle * MIN_CHALLENGE_STAKE);
         assert!(!w.registry().is_frozen(&cert_id));
         assert_eq!(
             w.registry().get_certificate(&cert_id).status,
@@ -4960,11 +5066,11 @@ fn an_ignored_fake_signature_claim_freezes_the_certificate_and_refunds_the_bond(
         );
     }
 
-    // Two full cycles bought exactly nothing: the reserve and the allocation
-    // were never once out of reach, and the griefer is as rich as they started.
+    // Two full cycles bought exactly nothing — the reserve and the allocation
+    // were never once out of reach — and cost the griefer two bonds, $200.
     assert_eq!(w.reserve_of(cert_id), RESERVE_CLAIM);
     assert_eq!(w.allocation_of(cert_id), ALLOCATION);
-    assert_eq!(w.balance(&w.challenger), FUNDING);
+    assert_eq!(w.balance(&w.challenger), FUNDING - 2 * MIN_CHALLENGE_STAKE);
     assert_eq!(w.total_in_the_system(), FUNDING * 5);
 }
 
@@ -4983,12 +5089,12 @@ fn an_ignored_fake_signature_claim_freezes_the_certificate_and_refunds_the_bond(
 fn a_backed_claim_re_arms_the_freeze_an_arbiter_gated_one_declined_to_take() {
     // --- Path 1: a proven predicate claim joins an unfrozen window ----------
     let (w, cert_id) = window_world(900_0000000); // $100 short of its claim
-    let _grief = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
+    let grief = w.challenge(cert_id, ProofType::FakeSignature, MIN_CHALLENGE_STAKE);
     assert!(!w.registry().is_frozen(&cert_id));
     let closes_at = w.cm().window_closes_at(&cert_id);
 
     // The shortfall is real and the vault proves it. Joining the window freezes
-    // the certificate to that window's close.
+    // the certificate until the window is settled.
     let honest = w.challenge(cert_id, ProofType::InsufficientReserve, MIN_CHALLENGE_STAKE);
     assert!(w.cm().get_challenge(&honest).proven);
     assert!(w.registry().is_frozen(&cert_id));
@@ -4996,10 +5102,11 @@ fn a_backed_claim_re_arms_the_freeze_an_arbiter_gated_one_declined_to_take() {
     assert!(w.vault().try_release_to_operator(&cert_id).is_err());
     assert!(w.staking().try_release_allocation(&cert_id).is_err());
 
-    // And it settles on its arithmetic, with the griefing claim beside it
-    // resolving `Unadjudicated` and taking nothing.
+    // And it settles on its arithmetic, with the griefing claim beside it —
+    // never ruled on — failing and forfeiting its bond.
     w.settle_window(cert_id);
     assert!(w.verdict_of(honest) == CmVerdict::ChallengeWins);
+    assert!(w.verdict_of(grief) == CmVerdict::ChallengeFails);
     assert_eq!(w.total_in_the_system(), FUNDING * 5);
 
     // --- Path 2: the arbiter upholds a `FakeSignature` claim ---------------
@@ -5266,4 +5373,221 @@ fn an_unruled_fake_signature_window_holds_the_collateral_past_the_deadline() {
     w.settle_window(cert_id);
     assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
     assert_eq!(w.balance(&w.victim), harm);
+}
+
+// ---------------------------------------------------------------------------
+// Stepped settlement and pull payouts
+// ---------------------------------------------------------------------------
+
+/// **A window with more claims than one step visits settles over several
+/// calls, and holds the collateral until the last one.**
+///
+/// Each `close_window` call runs one step and visits at most 7 claims. Nine
+/// claims therefore take six calls: scan (7), scan (2), price, pay (7),
+/// pay (2), finish. Until the finish the window still reads as open, the
+/// certificate stays frozen, and both vaults refuse to release — even though
+/// the ordinary settlement deadline is long past.
+///
+/// Nine `InsufficientReserve` claims share one $100 shortfall, so the arithmetic
+/// is:
+///
+///   weight each      = 1,000,000,000 / 9          = 111,111,111 stroops
+///   total harm       = 9 × 111,111,111            = 999,999,999
+///   payable          = min(999,999,999, 900 + 600 USDC) = 999,999,999
+///   reserve draw     = min(999,999,999, 900 USDC) = 999,999,999 -> treasury (R2)
+///   fee pool         = min(99,999,999, 9,000,000,000 - 999,999,999) = 99,999,999
+///   fee each         = 99,999,999 × 111,111,111 / 999,999,999 = 11,111,111 (no remainder)
+///   slash            = 999,999,999 - 999,999,999  = 0
+///   reserve left     = 9,000,000,000 - 999,999,999 - 99,999,999 = 7,900,000,002
+#[test]
+fn a_window_with_more_claims_than_one_step_settles_over_several_calls() {
+    let (w, cert_id) = window_world(900_0000000); // $100 short of its claim
+
+    // File on the last second filing is allowed, so the window closes after
+    // the ordinary deadline and only the window holds the collateral.
+    w.set_time(SETTLEMENT_DEADLINE - 1);
+    let mut claimants: [Address; 9] = core::array::from_fn(|_| Address::generate(&w.env));
+    claimants[0] = w.challenger.clone();
+    let mut ids = [0u64; 9];
+    for (i, c) in claimants.iter().enumerate() {
+        if i > 0 {
+            w.mint(c, MIN_CHALLENGE_STAKE);
+        }
+        ids[i] = w.challenge_as(
+            c,
+            c,
+            cert_id,
+            ProofType::InsufficientReserve,
+            MIN_CHALLENGE_STAKE,
+        );
+    }
+    assert_eq!(w.cm().get_window(&cert_id).unwrap().claims.len(), 9);
+    let closes_at = w.cm().window_closes_at(&cert_id);
+    w.set_time(closes_at);
+    assert!(closes_at > SETTLEMENT_DEADLINE);
+
+    let held = |w: &BoundWorld| {
+        assert!(w.cm().window_closes_at(&cert_id) != 0);
+        assert!(!w.cm().is_settled(&cert_id));
+        assert!(w.registry().is_frozen(&cert_id));
+        assert!(w.vault().try_release_to_operator(&cert_id).is_err());
+        assert!(w.staking().try_release_allocation(&cert_id).is_err());
+    };
+
+    // Calls 1–2: the scan. Read-only: the reserve has not moved and every
+    // verdict is still `Pending`.
+    for _ in 0..2 {
+        w.cm().close_window(&cert_id);
+        held(&w);
+        assert_eq!(w.reserve_of(cert_id), 900_0000000);
+        assert!(ids.iter().all(|id| w.verdict_of(*id) == CmVerdict::Pending));
+    }
+
+    // Call 3: price. The reserve draw and the fee pool leave the vault into
+    // the ChallengeManager now, in one go; still no verdict is written and
+    // nobody is credited.
+    w.cm().close_window(&cert_id);
+    held(&w);
+    assert_eq!(w.reserve_of(cert_id), 7_900_000_002);
+    assert!(ids.iter().all(|id| w.verdict_of(*id) == CmVerdict::Pending));
+    assert_eq!(w.cm().payout_of(&w.challenger), 0);
+
+    // Call 4: the first pay step visits the first 7 claims only.
+    w.cm().close_window(&cert_id);
+    held(&w);
+    for (i, id) in ids.iter().enumerate() {
+        let expected = if i < 7 {
+            CmVerdict::ChallengeWins
+        } else {
+            CmVerdict::Pending
+        };
+        assert!(w.verdict_of(*id) == expected);
+    }
+
+    // Call 5: the last two claims. Every verdict is final, yet the window is
+    // still open until the finish.
+    w.cm().close_window(&cert_id);
+    held(&w);
+    assert!(ids
+        .iter()
+        .all(|id| w.verdict_of(*id) == CmVerdict::ChallengeWins));
+
+    // Call 6: the finish. Now, and only now, the window is gone.
+    w.cm().close_window(&cert_id);
+    assert_eq!(w.cm().window_closes_at(&cert_id), 0);
+    assert!(w.cm().is_settled(&cert_id));
+    assert!(!w.registry().is_frozen(&cert_id));
+    assert_eq!(
+        w.registry().get_certificate(&cert_id).status,
+        CertStatus::Invalid
+    );
+
+    // The pots, as computed above. Nothing was pushed: each claimant is owed
+    // their bond plus an equal fee, and the treasury the reserve draw.
+    let fee_each = 11_111_111i128;
+    for c in claimants.iter() {
+        assert_eq!(w.cm().payout_of(c), MIN_CHALLENGE_STAKE + fee_each);
+    }
+    assert_eq!(w.cm().payout_of(&w.treasury), 999_999_999);
+    assert_eq!(w.reserve_of(cert_id), 7_900_000_002);
+
+    // The collateral now unwinds: the operator takes back the reserve left,
+    // and the allocation was retired whole (no slash) into free stake.
+    w.vault().release_to_operator(&cert_id);
+    assert_eq!(w.reserve_of(cert_id), 0);
+    assert_eq!(w.free_stake(), AUDITOR_STAKE);
+    assert_eq!(w.staking().get_stake(&w.auditor), AUDITOR_STAKE);
+
+    for c in claimants.iter() {
+        assert_eq!(w.collect(c), MIN_CHALLENGE_STAKE + fee_each);
+    }
+    w.collect_all();
+    assert_eq!(w.balance(&w.treasury), 999_999_999);
+    assert_eq!(w.balance(&w.challenger), FUNDING + fee_each);
+    assert_eq!(w.balance(&w.challenge_manager), 0);
+    assert_eq!(
+        w.total_in_the_system() + claimants[1..].iter().map(|c| w.balance(c)).sum::<i128>(),
+        FUNDING * 5 + MIN_CHALLENGE_STAKE * 8
+    );
+}
+
+/// **A victim's credit waits for them, and only they can take it.**
+///
+/// Settlement pays nobody: it credits `payout_of`, and the money stays in the
+/// ChallengeManager until its owner calls `withdraw_payout`. The credit does
+/// not lapse with time, nobody else's signature can withdraw it, and
+/// withdrawing it twice pays once.
+///
+///   reserve $1,000, assessed harm $300
+///   payable          = min(300, 1,000 + 600)      = $300
+///   reserve draw     = min(300, 1,000)            = $300 -> victim
+///   fee              = min(30, 1,000 - 300)       = $30  -> challenger
+///   slash            = min(300 - 300, 600)        = $0
+#[test]
+fn a_victims_credit_survives_until_withdrawn_and_only_the_owner_can_withdraw_it() {
+    let (w, cert_id) = window_world(RESERVE_CLAIM);
+    let harm = 300_0000000i128;
+    let fee = harm * CHALLENGER_FEE_BPS / 10_000;
+    let id = assessed_claim(&w, cert_id, &w.challenger, &w.victim, harm);
+
+    // Settle without collecting.
+    w.set_time(w.cm().window_closes_at(&cert_id));
+    w.step_until_settled(cert_id, |w| w.cm().close_window(&cert_id));
+    assert!(w.verdict_of(id) == CmVerdict::ChallengeWins);
+
+    // Owed, not paid: the tokens are still in the ChallengeManager.
+    assert_eq!(w.cm().payout_of(&w.victim), harm);
+    assert_eq!(w.cm().payout_of(&w.challenger), MIN_CHALLENGE_STAKE + fee);
+    assert_eq!(w.balance(&w.victim), 0);
+    assert_eq!(
+        w.balance(&w.challenge_manager),
+        harm + MIN_CHALLENGE_STAKE + fee
+    );
+    assert_eq!(w.total_in_the_system(), FUNDING * 5);
+
+    // Years later the credit is still there.
+    w.set_time(SETTLEMENT_DEADLINE + 10 * YEAR);
+    assert_eq!(w.cm().payout_of(&w.victim), harm);
+
+    // Nobody else can withdraw it: not the challenger signing for it...
+    w.env.set_auths(&[]);
+    w.env.mock_auths(&[MockAuth {
+        address: &w.challenger,
+        invoke: &MockAuthInvoke {
+            contract: &w.challenge_manager,
+            fn_name: "withdraw_payout",
+            args: (w.victim.clone(),).into_val(&w.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(w.cm().try_withdraw_payout(&w.victim).is_err());
+    // ...nor anyone with no signature at all.
+    w.env.set_auths(&[]);
+    assert!(w.cm().try_withdraw_payout(&w.victim).is_err());
+    w.mock_all_auths();
+    assert_eq!(w.cm().payout_of(&w.victim), harm);
+    assert_eq!(w.balance(&w.victim), 0);
+
+    // The challenger withdrawing their own credit takes only their own.
+    assert_eq!(w.collect(&w.challenger), MIN_CHALLENGE_STAKE + fee);
+    assert_eq!(w.cm().payout_of(&w.victim), harm);
+
+    // The victim, signing for themselves, takes it — once.
+    w.env.set_auths(&[]);
+    w.env.mock_auths(&[MockAuth {
+        address: &w.victim,
+        invoke: &MockAuthInvoke {
+            contract: &w.challenge_manager,
+            fn_name: "withdraw_payout",
+            args: (w.victim.clone(),).into_val(&w.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(w.cm().withdraw_payout(&w.victim), harm);
+    w.mock_all_auths();
+    assert_eq!(w.balance(&w.victim), harm);
+    assert_eq!(w.cm().payout_of(&w.victim), 0);
+    assert_eq!(w.cm().withdraw_payout(&w.victim), 0);
+    assert_eq!(w.balance(&w.victim), harm);
+    assert_eq!(w.total_in_the_system(), FUNDING * 5);
 }
