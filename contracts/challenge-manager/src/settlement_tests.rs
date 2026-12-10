@@ -22,6 +22,45 @@ enum K {
     PvTreasury,
 }
 
+/// A token with the two functions this contract uses (`transfer`,
+/// `balance`), a `mint`, and a block list: a transfer TO a blocked address
+/// panics, the way a SAC transfer to a G-account without a trustline does.
+#[contract]
+pub struct BlockToken;
+
+#[contracttype]
+enum T {
+    Bal(Address),
+    Blocked(Address),
+}
+
+#[contractimpl]
+impl BlockToken {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let b = Self::balance(env.clone(), to.clone());
+        env.storage().persistent().set(&T::Bal(to), &(b + amount));
+    }
+    pub fn block(env: Env, who: Address) {
+        env.storage().persistent().set(&T::Blocked(who), &true);
+    }
+    pub fn balance(env: Env, id: Address) -> i128 {
+        env.storage().persistent().get(&T::Bal(id)).unwrap_or(0)
+    }
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        if env.storage().persistent().has(&T::Blocked(to.clone())) {
+            panic!("cannot_receive");
+        }
+        let fb = Self::balance(env.clone(), from.clone());
+        assert!(amount >= 0 && amount <= fb);
+        env.storage()
+            .persistent()
+            .set(&T::Bal(from), &(fb - amount));
+        let tb = Self::balance(env.clone(), to.clone());
+        env.storage().persistent().set(&T::Bal(to), &(tb + amount));
+    }
+}
+
 fn send(env: &Env, to: &Address, amount: i128) {
     let token: Address = env.storage().instance().get(&K::Token).unwrap();
     token::Client::new(env, &token).transfer(&env.current_contract_address(), to, &amount);
@@ -227,10 +266,8 @@ impl World<'_> {
         let env = Env::default();
         env.mock_all_auths();
         env.cost_estimate().budget().reset_unlimited();
-        let token = env
-            .register_stellar_asset_contract_v2(Address::generate(&env))
-            .address();
-        let mint = token::StellarAssetClient::new(&env, &token);
+        let token = env.register(BlockToken, ());
+        let mint = BlockTokenClient::new(&env, &token);
 
         let registry = env.register(MoneyRegistry, ());
         MoneyRegistryClient::new(&env, &registry).set_claimed(&claimed);
@@ -284,8 +321,7 @@ impl World<'_> {
         let env = &self.env;
         let mut out = StdVec::new();
         let first = self.cm.get_challenge_count() + 1;
-        token::StellarAssetClient::new(env, &self.token)
-            .mint(&self.cm_id, &(STAKE * specs.len() as i128));
+        BlockTokenClient::new(env, &self.token).mint(&self.cm_id, &(STAKE * specs.len() as i128));
         env.as_contract(&self.cm_id, || {
             let mut w: ClaimWindow = env
                 .storage()
@@ -340,6 +376,26 @@ impl World<'_> {
         // A window holding a proven claim is frozen until settled.
         MoneyRegistryClient::new(env, &self.registry).set_claim_freeze(&1u64, &u64::MAX);
         out
+    }
+
+    /// Make `who` unable to receive tokens.
+    pub fn block(&self, who: &Address) {
+        BlockTokenClient::new(&self.env, &self.token).block(who);
+    }
+
+    /// What `who` has been paid: credited by settlement and not yet
+    /// withdrawn, plus anything already in its hands.
+    pub fn owed(&self, who: &Address) -> i128 {
+        self.cm.payout_of(who) + self.balance(who)
+    }
+
+    /// Every seeded party and the treasury withdraws what it is owed.
+    pub fn withdraw_all(&self, seeded: &[Seeded]) {
+        self.cm.withdraw_payout(&self.treasury);
+        for s in seeded {
+            self.cm.withdraw_payout(&s.challenger);
+            self.cm.withdraw_payout(&s.victim);
+        }
     }
 
     pub fn balance(&self, who: &Address) -> i128 {
@@ -404,14 +460,19 @@ fn test_the_slash_pays_unpaid_assessed_victims_before_the_treasury() {
 
     // 60 + 360 and 40 + 240: the reserve's 100 and the slash's 600, each split
     // 60:40 by assessed harm.
-    assert_eq!(w.balance(&seeded[0].victim), 420);
-    assert_eq!(w.balance(&seeded[1].victim), 280);
-    assert_eq!(w.balance(&w.treasury), 0);
+    assert_eq!(w.owed(&seeded[0].victim), 420);
+    assert_eq!(w.owed(&seeded[1].victim), 280);
+    assert_eq!(w.owed(&w.treasury), 0);
     assert_eq!(w.balance(&w.staking), 0);
     assert_eq!(w.balance(&w.vault), 0);
     for s in &seeded {
-        assert_eq!(w.balance(&s.challenger), STAKE);
+        assert_eq!(w.owed(&s.challenger), STAKE);
     }
+    // Everything is credited and still held here until withdrawn.
+    assert_eq!(w.balance(&w.cm_id), 700 + 2 * STAKE);
+    w.withdraw_all(&seeded);
+    assert_eq!(w.balance(&seeded[0].victim), 420);
+    assert_eq!(w.balance(&seeded[1].victim), 280);
     assert_eq!(w.balance(&w.cm_id), 0);
     assert_eq!(w.total(&seeded), before);
     assert!(w.invalid());
@@ -430,9 +491,9 @@ fn test_the_slash_stops_at_the_assessed_harm_and_the_rest_goes_to_treasury() {
 
     w.settle();
 
-    assert_eq!(w.balance(&seeded[0].victim), 300);
-    assert_eq!(w.balance(&seeded[1].victim), 0);
-    assert_eq!(w.balance(&w.treasury), 400);
+    assert_eq!(w.owed(&seeded[0].victim), 300);
+    assert_eq!(w.owed(&seeded[1].victim), 0);
+    assert_eq!(w.owed(&w.treasury), 400);
     assert_eq!(w.balance(&w.staking), 0);
     assert_eq!(w.total(&seeded), before);
 }
@@ -449,18 +510,25 @@ fn test_a_predicate_only_slash_goes_entirely_to_the_treasury() {
 
     // payable = min(900, 100 + 600) = 700: the reserve's 100 and the slash's
     // 600, all to the treasury.
-    assert_eq!(w.balance(&w.treasury), 700);
+    assert_eq!(w.owed(&w.treasury), 700);
     for s in &seeded {
-        assert_eq!(w.balance(&s.victim), 0);
-        assert_eq!(w.balance(&s.challenger), STAKE);
+        assert_eq!(w.owed(&s.victim), 0);
+        assert_eq!(w.owed(&s.challenger), STAKE);
     }
     assert_eq!(w.total(&seeded), before);
 }
 
 // ---- Decision B: settlement runs in bounded steps ---------------------------
 
-/// Claim visits one settlement call may make. Mirrors `SETTLE_STEP_CLAIMS`.
-const STEP: u32 = 10;
+/// Claim visits one scanning or paying call may make. Mirrors
+/// `SETTLE_STEP_CLAIMS`.
+const STEP: u32 = 7;
+
+/// Calls a window of `n` claims takes: scan, price (alone), pay, finish
+/// (alone).
+fn calls_for(n: usize) -> u32 {
+    2 * (n as u32).div_ceil(STEP) + 2
+}
 
 /// What every address should end up holding, worked out from the waterfall's
 /// definition in one pass over the whole window — the single-transaction
@@ -506,7 +574,8 @@ fn reference(
         .collect();
     let mut rejected = 0i128;
     for (i, s) in specs.iter().enumerate() {
-        if s.adjudicated && !s.proven {
+        if !s.proven {
+            // Ruled false, false at filing, or never ruled: forfeited.
             rejected += STAKE;
         } else {
             challenger[i] += STAKE;
@@ -630,24 +699,39 @@ fn check_batched(
 
     let calls = w.settle();
 
-    // Every claim is visited twice — once to price the window, once to pay
-    // it — at most STEP visits per call.
-    assert_eq!(calls, (2 * specs.len() as u32).div_ceil(STEP));
+    // Every claim is visited twice — once to scan the window, once to pay
+    // it — at most STEP visits per call, plus one call each for `price` and
+    // `finish`.
+    assert_eq!(calls, calls_for(specs.len()));
     for (i, s) in seeded.iter().enumerate() {
         assert_eq!(
-            w.balance(&s.challenger),
+            w.owed(&s.challenger),
             expect.challenger[i],
             "challenger {i}"
         );
-        assert_eq!(w.balance(&s.victim), expect.victim[i], "victim {i}");
+        assert_eq!(w.owed(&s.victim), expect.victim[i], "victim {i}");
         assert!(w.cm.get_challenge(&s.id).verdict != Verdict::Pending);
     }
-    assert_eq!(w.balance(&w.treasury), expect.treasury);
+    assert_eq!(w.owed(&w.treasury), expect.treasury);
     assert_eq!(w.balance(&w.pv_treasury), expect.pv_treasury);
     assert_eq!(w.cm.is_settled(&1u64), expect.settled);
     assert_eq!(w.invalid(), expect.settled);
     assert_eq!(w.freeze(), 0);
     assert_eq!(w.cm.get_bonds_held(), 0);
+    assert_eq!(w.total(&seeded), before);
+
+    // Everyone withdraws: each balance is exactly what the reference says,
+    // a second withdrawal sends nothing, and all this contract still holds
+    // is the bounty pool (this window's forfeited bonds, less any bounty).
+    w.withdraw_all(&seeded);
+    for (i, s) in seeded.iter().enumerate() {
+        assert_eq!(w.balance(&s.challenger), expect.challenger[i]);
+        assert_eq!(w.balance(&s.victim), expect.victim[i]);
+        assert_eq!(w.cm.withdraw_payout(&s.challenger), 0);
+        assert_eq!(w.cm.payout_of(&s.victim), 0);
+    }
+    assert_eq!(w.balance(&w.treasury), expect.treasury);
+    assert_eq!(w.balance(&w.cm_id), w.cm.get_bounty_pool());
     assert_eq!(w.total(&seeded), before);
 }
 
@@ -727,7 +811,7 @@ fn test_an_early_close_of_a_large_window_runs_in_steps() {
         w.cm.close_window_early(&key);
         calls += 1;
     }
-    assert_eq!(calls, (2 * specs.len() as u32).div_ceil(STEP));
+    assert_eq!(calls, calls_for(specs.len()));
     for s in &seeded {
         assert!(w.cm.get_challenge(&s.id).verdict == Verdict::ChallengeFails);
     }
@@ -745,7 +829,9 @@ fn test_an_early_close_of_a_large_window_runs_in_steps() {
 fn test_an_early_close_that_meets_a_live_claim_late_is_abandoned() {
     let w = World::new(0, 1_000, 1_000, None);
     let mut specs: StdVec<Spec> = (0..(3 * STEP + 1)).map(|_| ruled_false()).collect();
-    specs[25] = unruled();
+    // Met by the third scanning call.
+    let live = 2 * STEP as usize + 1;
+    specs[live] = unruled();
     let seeded = w.seed(&specs);
     let key = seeded[0].id;
     let cm_before = w.balance(&w.cm_id);
@@ -760,5 +846,200 @@ fn test_an_early_close_that_meets_a_live_claim_late_is_abandoned() {
         assert!(w.cm.get_challenge(&s.id).verdict == Verdict::Pending);
     }
     // The arbiter can rule again: the window is no longer being settled.
-    w.cm.resolve_by_arbiter(&seeded[25].id, &false, &0i128, &w.arbiter);
+    w.cm.resolve_by_arbiter(&seeded[live].id, &false, &0i128, &w.arbiter);
+}
+
+/// A one-claim window and a half-step window both take four calls: scan,
+/// price, pay, finish — and still pay exactly the reference amounts.
+#[test]
+fn test_small_windows_take_four_calls() {
+    assert_eq!(calls_for(1), 4);
+    assert_eq!(calls_for(STEP as usize / 2), 4);
+    check_batched(&[upheld(300)], 0, 100, 600, Some(50));
+    let half: StdVec<Spec> = (0..STEP as i128 / 2).map(|i| upheld(100 + i)).collect();
+    check_batched(&half, 0, 100, 600, Some(50));
+}
+
+/// `price` and `finish` are calls of their own: the call that sizes the pots
+/// visits no claim, and the call that finishes visits no claim either.
+#[test]
+fn test_price_and_finish_visit_no_claims() {
+    let w = World::new(0, 100, 600, None);
+    let specs: StdVec<Spec> = (0..STEP as i128).map(|i| upheld(100 + i)).collect();
+    let seeded = w.seed(&specs);
+    let before = w.total(&seeded);
+    let pending = |w: &World| {
+        seeded
+            .iter()
+            .filter(|s| w.cm.get_challenge(&s.id).verdict == Verdict::Pending)
+            .count()
+    };
+    w.env.ledger().set_timestamp(CLAIM_WINDOW_SECONDS);
+
+    // Scan: reads every claim, moves nothing.
+    w.cm.close_window(&1u64);
+    assert_eq!(pending(&w), STEP as usize);
+    assert_eq!(w.balance(&w.staking), 600);
+    assert_eq!(w.balance(&w.vault), 100);
+
+    // Price, alone: the reserve draw and the slash are collected, no claim
+    // is visited. The assessed harm exceeds the reserve of 100, so the whole
+    // reserve is drawn and the slash is the rest, up to the allocation.
+    let harm: i128 = (0..STEP as i128).map(|i| 100 + i).sum();
+    let slash = (harm - 100).min(600);
+    w.cm.close_window(&1u64);
+    assert_eq!(pending(&w), STEP as usize);
+    assert_eq!(w.balance(&w.vault), 0);
+    assert_eq!(w.balance(&w.staking), 600 - slash);
+    assert_eq!(w.balance(&w.cm_id), 100 + slash + STAKE * STEP as i128);
+
+    // Pay: every claim is final, but the window is still open and frozen.
+    w.cm.close_window(&1u64);
+    assert_eq!(pending(&w), 0);
+    assert!(w.cm.window_closes_at(&1u64) != 0);
+    assert_eq!(w.freeze(), u64::MAX);
+    assert!(!w.cm.is_settled(&1u64));
+    assert!(!w.invalid());
+
+    // Finish, alone: no claim changes, the certificate is settled.
+    let victims: StdVec<i128> = seeded.iter().map(|s| w.owed(&s.victim)).collect();
+    w.cm.close_window(&1u64);
+    for (s, v) in seeded.iter().zip(victims) {
+        assert_eq!(w.owed(&s.victim), v);
+        assert!(w.cm.get_challenge(&s.id).verdict == Verdict::ChallengeWins);
+    }
+    assert_eq!(w.cm.window_closes_at(&1u64), 0);
+    assert_eq!(w.freeze(), 0);
+    assert!(w.cm.is_settled(&1u64));
+    assert!(w.invalid());
+    assert_eq!(w.total(&seeded), before);
+}
+
+// ---- No push to an individual can block a settlement ------------------------
+
+/// A victim and a challenger who cannot receive tokens (a G-account without
+/// a trustline, say) do not stop the window settling: settlement credits
+/// them instead of pushing to them.
+#[test]
+fn test_a_recipient_that_cannot_receive_does_not_block_settlement() {
+    let w = World::new(1_000, 100, 600, Some(50));
+    let seeded = w.seed(&[upheld(600), upheld(400), shortfall_claim(900)]);
+    w.block(&seeded[0].victim);
+    w.block(&seeded[1].challenger);
+    w.block(&seeded[2].challenger);
+
+    w.settle();
+
+    assert_eq!(w.cm.window_closes_at(&1u64), 0);
+    assert_eq!(w.freeze(), 0);
+    assert!(w.cm.is_settled(&1u64));
+    for s in &seeded {
+        assert!(w.cm.get_challenge(&s.id).verdict == Verdict::ChallengeWins);
+    }
+}
+
+/// After that settlement, everyone who can receive withdraws; a blocked
+/// address's withdrawal fails for it alone and leaves its credit intact.
+/// Withdrawal needs the recipient's own authorisation, and is idempotent.
+#[test]
+fn test_payouts_are_withdrawn_by_their_owners_only() {
+    let w = World::new(1_000, 100, 600, Some(50));
+    let seeded = w.seed(&[upheld(600), upheld(400), shortfall_claim(900)]);
+    let before = w.total(&seeded);
+    let expect = reference(
+        &[upheld(600), upheld(400), shortfall_claim(900)],
+        1_000,
+        100,
+        600,
+        Some(50),
+    );
+    let blocked = seeded[0].victim.clone();
+    w.block(&blocked);
+    w.settle();
+
+    // Every credit matches the reference, blocked or not.
+    for (i, s) in seeded.iter().enumerate() {
+        assert_eq!(w.cm.payout_of(&s.challenger), expect.challenger[i]);
+        assert_eq!(w.cm.payout_of(&s.victim), expect.victim[i]);
+    }
+    assert_eq!(w.cm.payout_of(&w.treasury), expect.treasury);
+
+    // Nobody can withdraw someone else's credit.
+    w.env.set_auths(&[]);
+    assert!(w.cm.try_withdraw_payout(&seeded[1].victim).is_err());
+    w.env.mock_all_auths();
+
+    // The blocked victim's withdrawal fails, and keeps its credit.
+    assert!(w.cm.try_withdraw_payout(&blocked).is_err());
+    assert_eq!(w.cm.payout_of(&blocked), expect.victim[0]);
+
+    // Everyone else is paid, once.
+    assert_eq!(w.cm.withdraw_payout(&seeded[1].victim), expect.victim[1]);
+    assert_eq!(w.cm.withdraw_payout(&seeded[1].victim), 0);
+    assert_eq!(w.balance(&seeded[1].victim), expect.victim[1]);
+    assert_eq!(w.cm.withdraw_payout(&w.treasury), expect.treasury);
+    for (i, s) in seeded.iter().enumerate() {
+        assert_eq!(w.cm.withdraw_payout(&s.challenger), expect.challenger[i]);
+    }
+
+    // Conservation: tokens moved only between parties, and what this contract
+    // still holds is exactly the blocked victim's credit plus the bounty pool.
+    assert_eq!(w.total(&seeded), before);
+    assert_eq!(
+        w.balance(&w.cm_id),
+        w.cm.payout_of(&blocked) + w.cm.get_bounty_pool()
+    );
+}
+
+/// A blocked treasury does not stop a fraud settlement either.
+#[test]
+fn test_a_treasury_that_cannot_receive_does_not_block_settlement() {
+    let w = World::new(1_000, 100, 600, None);
+    let seeded = w.seed(&[shortfall_claim(900)]);
+    w.block(&w.treasury);
+
+    w.settle();
+
+    assert!(w.cm.is_settled(&1u64));
+    assert!(w.cm.get_challenge(&seeded[0].id).verdict == Verdict::ChallengeWins);
+}
+
+// ---- An arbiter-gated claim nobody ruled on forfeits its bond ---------------
+
+/// The arbiter never ruled: the claim fails, and its bond joins the bounty
+/// pool exactly like any other failed claim's.
+#[test]
+fn test_an_unruled_claim_fails_and_forfeits_its_bond() {
+    let w = World::new(0, 100, 600, None);
+    let seeded = w.seed(&[unruled()]);
+
+    w.settle();
+
+    assert!(w.cm.get_challenge(&seeded[0].id).verdict == Verdict::ChallengeFails);
+    assert_eq!(w.cm.get_bounty_pool(), STAKE);
+    assert_eq!(w.cm.get_bonds_held(), 0);
+    assert_eq!(w.owed(&seeded[0].challenger), 0);
+    assert!(!w.cm.is_settled(&1u64));
+    assert_eq!(w.freeze(), 0);
+}
+
+// ---- The arbiter cannot also be the treasury --------------------------------
+
+#[test]
+#[should_panic(expected = "arbiter_is_treasury")]
+fn test_initialize_refuses_an_arbiter_that_is_the_treasury() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let cm = ChallengeManagerClient::new(&env, &env.register(ChallengeManager, ()));
+    let same = Address::generate(&env);
+    cm.initialize(
+        &Address::generate(&env),
+        &Address::generate(&env),
+        &Address::generate(&env),
+        &Address::generate(&env),
+        &Address::generate(&env),
+        &same,
+        &same,
+        &STAKE,
+    );
 }

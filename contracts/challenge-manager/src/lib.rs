@@ -41,17 +41,21 @@ pub enum Verdict {
     /// Proven at filing (or upheld by the arbiter), still true at window
     /// close: admitted to settlement.
     ChallengeWins,
-    /// Wrong at filing, or ruled false by the arbiter. The bond is forfeited —
-    /// this is the only outcome that forfeits one.
+    /// Wrong at filing, ruled false by the arbiter, or an arbiter-gated claim
+    /// the arbiter never ruled on. The bond is forfeited — this is the only
+    /// outcome that forfeits one.
     ChallengeFails,
     /// DESIGN-V2 §2. Right at filing, remedied by the operator before the
-    /// window was settled. The bond is returned **in full** and, unless another
+    /// window was settled. The bond is credited back **in full** and, unless another
     /// claim in the window is admitted, the certificate survives and nobody is
     /// slashed.
     Cured,
-    /// An arbiter-gated claim (`FakeSignature`) the arbiter never ruled on
-    /// before the window closed. The bond is returned in full: a claim nobody
-    /// judged is not a claim the challenger got wrong.
+    /// NEVER WRITTEN BY THIS VERSION. It marked an arbiter-gated claim
+    /// (`FakeSignature`) the arbiter never ruled on, settled with its bond
+    /// refunded. Such a claim now settles as `ChallengeFails` (see
+    /// `classify`). The variant stays so the type, and the bindings generated
+    /// from it, do not change, and so records written by an earlier version
+    /// still decode.
     Unadjudicated,
 }
 
@@ -150,10 +154,17 @@ pub enum DataKey {
     /// by `cert_id`. Present from the first `close_window` /
     /// `close_window_early` step until the last; see `settle_step`.
     Settling(u64),
-    /// Money a batched settlement has taken delivery of (the slash, the
-    /// forfeited premium, reserved hygiene bounty shares) and not yet paid
-    /// out. Not bounty-pool money, so `bounty_pool` subtracts it.
+    /// Money this contract holds for settlement payouts: pots a settlement
+    /// has taken delivery of but not yet credited (the reserve draw and fee,
+    /// the slash, the forfeited premium, reserved hygiene bounty shares) plus
+    /// every `Payout` credit not yet withdrawn. Not bounty-pool money, so
+    /// `bounty_pool` subtracts it.
     PayoutsHeld,
+    /// What an address may withdraw (`withdraw_payout`): every amount a
+    /// settlement owes it — returned bonds, fees, bounties, victim shares, and
+    /// for the treasury everything no claim was owed. Credited, never pushed,
+    /// so no recipient can make a settlement fail by being unable to receive.
+    Payout(Address),
 }
 
 /// The progress of a batched settlement (`DataKey::Settling`). Internal: no
@@ -163,8 +174,9 @@ pub enum DataKey {
 pub struct Settlement {
     /// Started by `close_window_early`: every claim must be already-wrong.
     pub early: bool,
-    /// False while pricing (pass 1), true while paying (pass 2).
-    pub paying: bool,
+    /// Which step comes next: `PHASE_SCAN`, `PHASE_PRICE`, `PHASE_PAY` or
+    /// `PHASE_FINISH`.
+    pub phase: u32,
     /// The next index into the window's `claims` for the current pass.
     pub cursor: u32,
     /// The live predicates, each read once (see `live_predicate`).
@@ -177,7 +189,7 @@ pub struct Settlement {
     pub arbitrated_harm: i128,
     pub shortfall: i128,
     pub shortfall_claims: i128,
-    // The pots, sized once when pass 1 ends.
+    // The pots, sized once by the price step.
     pub total_harm: i128,
     pub reserve_draw: i128,
     pub victim_pool: i128,
@@ -186,7 +198,7 @@ pub struct Settlement {
     pub slash_to_victims: i128,
     pub premium_received: i128,
     pub bounty_share: i128,
-    // Paid out so far by pass 2, so `finish` can send each remainder on.
+    // Credited so far by pass 2, so `finish` can credit each remainder on.
     pub victim_paid: i128,
     pub fee_paid: i128,
     pub slash_victims_paid: i128,
@@ -197,7 +209,7 @@ impl Settlement {
     fn start(early: bool) -> Self {
         Settlement {
             early,
-            paying: false,
+            phase: PHASE_SCAN,
             cursor: 0,
             live_reserve: None,
             live_bound: None,
@@ -223,24 +235,53 @@ impl Settlement {
     }
 }
 
-/// Claim visits one settlement call may make, across both passes (every
-/// claim is visited twice: once to price the window, once to pay it).
+/// The four kinds of settlement step, in order. A call runs exactly one.
+const PHASE_SCAN: u32 = 0;
+const PHASE_PRICE: u32 = 1;
+const PHASE_PAY: u32 = 2;
+const PHASE_FINISH: u32 = 3;
+
+/// Claim visits one scanning or paying call may make. `price` and `finish`
+/// are calls of their own and visit no claim, so a window of `n` claims takes
+/// `2 * ceil(n / SETTLE_STEP_CLAIMS) + 2` calls: scan, price, pay, finish.
+/// A one-claim window takes four.
 ///
-/// THE BUDGET. A paying visit to an admitted claim reads its record and
-/// writes it back, and moves up to five transfers (victim share of the
-/// reserve, fee, slash and premium; the bond) — through the reserve vault
-/// for the first two. The entries only that claim touches are its record,
-/// its challenger's balance and its victim's balance: about three. The rest
-/// (this contract, the vault, staking, the token, the treasury) are shared
-/// by every claim in the call, about a dozen. Ten visits is therefore some
-/// 40 ledger entries and a few dozen cross-contract calls per transaction —
-/// meant to sit well inside the network's per-transaction footprint and
-/// instruction limits. Those limits are network settings, not constants of
-/// this contract: measure a full step against the live network before
-/// raising this. Lowering it only costs more calls.
+/// THE BUDGET. Soroban caps each transaction's footprint and work. Assumed
+/// here: 40 ledger entries read (every footprint entry counts, contract
+/// instances and wasm code included), 25 written, 100M instructions — the
+/// launch-era (Protocol 20) mainnet values. Those are network configuration,
+/// not constants of this contract; the live values may be higher, and a full
+/// step of each kind should be measured on testnet by simulation before this
+/// number is raised. Lowering it only costs more calls.
 ///
-/// A window of up to five claims still settles in a single call.
-const SETTLE_STEP_CLAIMS: u32 = 10;
+/// Entries per call, worst case, counted from the code of every contract
+/// each step calls (fixed = this contract's instance, its wasm, `Window`,
+/// `Settling`; "bal X" = the token balance entry, a trustline or contract
+/// data, of X; "credit X" = `Payout(X)`):
+///
+/// | step | reads | writes |
+/// |---|---|---|
+/// | scan, `k` visits | fixed 4 + `k` (`Challenge`) + ≤ 11 live readings, each once per settlement (registry instance, wasm, `Certificate`, `AgentCert`; vault instance, wasm, `Balance`; router instance, wasm, `Spent`, `PostExpiry`) | 2 |
+/// | price, fraud, premium vault set | 22: fixed 4 + vault instance, wasm, `Balance` + token instance, bal vault, bal staking, bal this + staking instance, wasm, `Allocation`, `AllocationAuditor`, `Allocated`, `Stake` + premium vault instance, wasm, `Coverage`, bal premium vault, bal its treasury | 12 |
+/// | price, hygiene | 6: fixed 4 + token instance, bal this | 2 |
+/// | pay, `k` visits, each claim with its own challenger and victim | fixed 4 + 3`k`: per claim `Challenge`, credit challenger, credit victim — no cross-contract call at all | 2 + 3`k` (this instance, `Settling`) |
+/// | finish, fraud | 18: fixed 4 + `Settled` + credit treasury + staking instance, wasm, `Allocation`, `AllocationAuditor`, `AllocationUnlockAt`, `Allocated`, `Stake` + registry instance, wasm, `Certificate`, `AgentCert`, `ClaimFreeze` | 11 |
+/// | finish, hygiene, premium vault set | 23: as fraud without the credit, plus premium vault instance, wasm, `Coverage`, token instance, bal premium vault, bal its treasury | 14 |
+/// | finish, nothing admitted | 8: fixed 4 + registry instance, wasm, `Certificate`, `ClaimFreeze` | 4 |
+/// | `withdraw_payout` (not a step) | 6: this instance, wasm, credit, token instance, bal this, bal recipient | 4 |
+///
+/// The paying call binds: `2 + 3k ≤ 25` gives `k ≤ 7` (and `4 + 3k ≤ 40`
+/// gives `k ≤ 12`). At 7 a paying call reads 25 entries and writes 23, a
+/// scanning call reads at most 22, and `price` and `finish` fit with room to
+/// spare. Since payouts are credits, a paying visit makes no cross-contract
+/// call, so its instruction cost is this contract's own storage work; the
+/// scan's first live readings and `price`/`finish` make the wasm calls, a
+/// bounded handful each. All of it is an estimate to be measured on testnet.
+///
+/// Before `price` and `finish` were steps of their own they rode on the call
+/// that ended a pass, adding their entries to a full batch of visits, which
+/// no batch size made safe.
+const SETTLE_STEP_CLAIMS: u32 = 7;
 
 /// The challenger's fee, in basis points of **proven harm**.
 ///
@@ -388,6 +429,16 @@ impl ChallengeManager {
     ) {
         if env.storage().instance().has(&DataKey::Registry) {
             panic!("already_initialized");
+        }
+        // The arbiter names the victims, and a named victim can receive the
+        // auditor's slash (step 3) as well as the reserve and the premium. The
+        // treasury receives whatever no victim is owed. One party holding both
+        // roles would decide, through the victims it names, how the auditor's
+        // money divides between its two pockets — so the two must be distinct
+        // parties. This contract can only check that they are distinct
+        // addresses; that the operator is neither is enforced at deploy.
+        if arbiter == treasury {
+            panic!("arbiter_is_treasury");
         }
         env.storage().instance().set(&DataKey::Registry, &registry);
         env.storage()
@@ -660,7 +711,9 @@ impl ChallengeManager {
             }
             // A forged auditor signature leaves no on-chain trace to read, so
             // there is nothing to evaluate at filing. It is recorded
-            // un-adjudicated and waits for `resolve_by_arbiter`.
+            // un-adjudicated and waits for `resolve_by_arbiter`; if no ruling
+            // comes before the window closes, it fails and its bond is
+            // forfeited (see `classify`).
             ProofType::FakeSignature => (false, 0i128, false),
         };
 
@@ -708,25 +761,19 @@ impl ChallengeManager {
         // THE FIX: an arbiter-gated claim does not freeze anything. A claim
         // still opens a window, still waits for the arbiter, and still settles
         // normally — it simply does not lock the operator's reserve or the
-        // auditor's allocation while it does so. The grief then BUYS NOTHING,
-        // which is the only durable answer: there is no longer a thing to
-        // purchase, at any price.
+        // auditor's allocation while it does so.
         //
-        // WHY NOT THE OTHER CANDIDATE — a higher bond for arbiter-gated proof
-        // types. It prices the grief instead of removing it, and an attacker who
-        // can afford the price still gets the freeze. Worse, on this specific
-        // attack the lever does not even connect: the bond is REFUNDED under
-        // `Unadjudicated`, so raising it raises the griefer's float and not
-        // their cost. Making it bite would mean forfeiting the bond of a
-        // claimant whose arbiter never ruled — punishing the innocent for the
-        // arbiter's silence — which is the one thing the `Unadjudicated` branch
-        // exists to avoid.
-        //
-        // AND SO `Unadjudicated` STILL REFUNDS IN FULL, now as a decision rather
-        // than as a leak. Its stated reason was always right — "a claim nobody
-        // judged is not a claim the challenger got wrong" — and it was only ever
-        // a problem because the claim bought a freeze on the way past. With the
-        // freeze gone the refund costs the protocol nothing.
+        // AND AN UNRULED ONE NOW FORFEITS ITS BOND. The window it opens still
+        // has to run its 72 hours, and once a proven claim joins it the
+        // certificate is frozen until it settles; a refunded bond made holding
+        // that window open free. So a claim the arbiter never rules on settles
+        // as `ChallengeFails`, its bond into the bounty pool like any other
+        // failed claim's (`classify`). Whoever files an arbiter-gated claim
+        // carries the risk that the arbiter does not find it worth upholding;
+        // the minimum bond is the price of the attempt. (The earlier rule —
+        // refund in full, because "a claim nobody judged is not a claim the
+        // challenger got wrong" — is why `Verdict::Unadjudicated` exists; it is
+        // no longer written.)
         //
         // THE FREEZE STILL ATTACHES THE MOMENT ANYTHING BACKS THE CLAIM: a
         // predicate that proved true at filing (below, in both branches, because
@@ -1022,9 +1069,10 @@ impl ChallengeManager {
     // for ever. So each call does a bounded amount of work, records how far it
     // got in `DataKey::Settling`, and the next call — by anyone — carries on.
     // Once a settlement has started, every later call continues it, whatever
-    // the time. A window of up to `SETTLE_STEP_CLAIMS / 2` claims still settles
-    // in a single call. `settle_step` describes the passes and exactly what is
-    // observable between calls.
+    // the time. Sizing the pots and finishing are calls of their own, so even
+    // a one-claim window takes four calls: scan, price, pay, finish (see
+    // `SETTLE_STEP_CLAIMS`). `settle_step` describes the passes and exactly
+    // what is observable between calls.
     //
     // WHAT "ADMITTED" MEANS, and it is two different questions:
     //
@@ -1034,7 +1082,7 @@ impl ChallengeManager {
     //   * Is the certificate still BROKEN? Answered from LIVE state, read once
     //     per proof type per settlement (see `live_predicate`). This is
     //     the cure check, and it can only ever move in the challenger's favour:
-    //     a cured claim gets its bond back in full and is simply not paid,
+    //     a cured claim gets its bond credited back in full and is simply not paid,
     //     because there is nothing left to compensate.
     //
     // PRO RATA, NOT FIRST-COME. Every pot is divided by each admitted claim's
@@ -1194,33 +1242,41 @@ impl ChallengeManager {
     /// and returns exactly the same bonds, in exactly the same way, as the
     /// close that was coming anyway.
     ///
-    /// TWO PASSES over `w.claims`, sharing one budget of `SETTLE_STEP_CLAIMS`
-    /// claim visits per call:
+    /// FOUR KINDS OF STEP, and each call runs exactly one of them
+    /// (`Settlement::phase`):
     ///
-    /// 1. PRICE. Read-only. Classify every claim, accumulate what the pots
-    ///    are sized from (the admitted count, the assessed harm, the shared
-    ///    shortfall, the bonds this window will forfeit), and in early mode
-    ///    check that no claim is live. When the last claim has been read the
-    ///    pots are sized in one go (`price`), and from then on they are
-    ///    fixed: the slash and the forfeited premium are collected into this
-    ///    contract at that moment.
-    /// 2. PAY. Visit every claim again and settle it: its verdict is written
-    ///    and its bond, share of every pot and bounty move. The claim records
-    ///    are immutable by then (nothing may join, nobody may rule), and the
-    ///    live readings were taken once in pass 1, so a claim classifies the
-    ///    same way in both passes.
+    /// 1. SCAN, up to `SETTLE_STEP_CLAIMS` claim visits per call. Read-only.
+    ///    Classify every claim, accumulate what the pots are sized from (the
+    ///    admitted count, the assessed harm, the shared shortfall, the bonds
+    ///    this window will forfeit), and in early mode check that no claim is
+    ///    live. The call that reads the last claim stops there.
+    /// 2. PRICE, one call, no claim visits. The pots are sized in one go
+    ///    (`price`), and from then on they are fixed: the slash and the
+    ///    forfeited premium are collected into this contract at that moment.
+    /// 3. PAY, up to `SETTLE_STEP_CLAIMS` claim visits per call. Visit every
+    ///    claim again and settle it: its verdict is written and its bond,
+    ///    share of every pot and bounty move. The claim records are immutable
+    ///    by then (nothing may join, nobody may rule), and the live readings
+    ///    were taken once in the scan, so a claim classifies the same way in
+    ///    both passes. The call that pays the last claim stops there.
+    /// 4. FINISH, one call, no claim visits (`finish`): the rounding
+    ///    remainders go to the treasury, the allocation retires, the
+    ///    certificate is invalidated, `Settled` is set, the window and the
+    ///    progress entry are removed and the freeze is cleared.
     ///
-    /// The final visit runs `finish`: the rounding remainders go to the
-    /// treasury, the allocation retires, the certificate is invalidated,
-    /// `Settled` is set, the window and the progress entry are removed and the
-    /// freeze is cleared. Until then the window still reads as open
+    /// `price` and `finish` each touch a dozen or two ledger entries of other
+    /// contracts, so neither shares a call with claim visits; the per-call
+    /// counts are in `SETTLE_STEP_CLAIMS`. Until then the window still reads as open
     /// (`window_closes_at != 0`), so the vaults stay locked, and `is_settled`
     /// is false.
     ///
-    /// WHAT IS OBSERVABLE BETWEEN CALLS. During pass 1, nothing: no state but
-    /// the progress entry changes. During pass 2, the claims already visited
-    /// carry their final verdicts and have been paid; the rest are still
-    /// `Pending`. Every pot was sized before the first payment, so the order
+    /// WHAT IS OBSERVABLE BETWEEN CALLS. During the scan, nothing: no state
+    /// but the progress entry changes. After `price`, the slash has left the
+    /// auditor's allocation and the forfeited premium its vault, both held by
+    /// this contract (`PayoutsHeld`); no claim has changed. During the pay
+    /// pass, the claims already visited carry their final verdicts and have
+    /// been paid; the rest are still `Pending`. Between the last paying call
+    /// and `finish`, every claim is final but the window still reads as open. Every pot was sized before the first payment, so the order
     /// in which claims are paid changes nothing.
     ///
     /// Storage lifetime: every call that does not finish rewrites the progress
@@ -1230,7 +1286,7 @@ impl ChallengeManager {
         let n = w.claims.len();
         let mut budget = SETTLE_STEP_CLAIMS;
 
-        if !s.paying {
+        if s.phase == PHASE_SCAN {
             while budget > 0 && s.cursor < n {
                 let id = w.claims.get(s.cursor).unwrap();
                 let ch = Self::get(env, id);
@@ -1269,24 +1325,28 @@ impl ChallengeManager {
                 budget -= 1;
             }
             if s.cursor == n {
-                Self::price(env, cert_id, &mut s);
-                s.paying = true;
-                s.cursor = 0;
+                s.phase = PHASE_PRICE;
             }
-        }
-
-        if s.paying {
+        } else if s.phase == PHASE_PRICE {
+            // A step of its own: no claim visits share this call.
+            Self::price(env, cert_id, &mut s);
+            s.phase = PHASE_PAY;
+            s.cursor = 0;
+        } else if s.phase == PHASE_PAY {
             while budget > 0 && s.cursor < n {
                 let id = w.claims.get(s.cursor).unwrap();
                 let ch = Self::get(env, id);
-                Self::pay_claim(env, cert_id, id, &ch, &mut s);
+                Self::pay_claim(env, id, &ch, &mut s);
                 s.cursor += 1;
                 budget -= 1;
             }
             if s.cursor == n {
-                Self::finish(env, cert_id, &s);
-                return;
+                s.phase = PHASE_FINISH;
             }
+        } else {
+            // A step of its own: no claim visits share this call.
+            Self::finish(env, cert_id, &s);
+            return;
         }
 
         env.storage()
@@ -1299,14 +1359,18 @@ impl ChallengeManager {
 
     /// The verdict a claim settles to. `ChallengeWins` here means "admitted".
     fn classify(env: &Env, ch: &Challenge, s: &mut Settlement) -> Verdict {
-        if !ch.adjudicated {
-            // The arbiter never ruled. Not the challenger's fault, so the
-            // bond comes back whole.
-            Verdict::Unadjudicated
-        } else if !ch.proven {
-            // Wrong at filing, or ruled false by the arbiter. The only
-            // outcome that forfeits a bond, and a later cure cannot launder
-            // it into anything else.
+        if !ch.adjudicated || !ch.proven {
+            // Wrong at filing, ruled false by the arbiter, or an arbiter-gated
+            // claim nobody ruled on. The only outcome that forfeits a bond,
+            // and a later cure cannot launder it into anything else.
+            //
+            // THE UNRULED CASE FORFEITS TOO. A `FakeSignature` claim that
+            // never got a ruling used to settle as `Unadjudicated` with its
+            // bond refunded, so filing one held a window open — and the
+            // certificate's collateral with it, once anything joined — for 72
+            // hours at no cost but gas. A claim nobody upheld is a claim that
+            // failed; whoever files an arbiter-gated claim takes on the risk
+            // that the arbiter does not find it worth upholding.
             Verdict::ChallengeFails
         } else if !Self::live_predicate(env, ch, s) {
             // DESIGN-V2 §2, mechanism 2: right at filing, fixed since.
@@ -1365,67 +1429,45 @@ impl ChallengeManager {
         }
     }
 
-    /// Pass 2's visit to one claim: write its verdict and move its money.
-    fn pay_claim(env: &Env, cert_id: u64, id: u64, ch: &Challenge, s: &mut Settlement) {
+    /// Pass 2's visit to one claim: write its verdict and credit what it is
+    /// owed. No token moves here: every amount is credited to its recipient's
+    /// payout balance (`credit`), withdrawn later by `withdraw_payout`. The
+    /// money is already in this contract — bonds since filing, every pot
+    /// since `price`.
+    fn pay_claim(env: &Env, id: u64, ch: &Challenge, s: &mut Settlement) {
         match Self::classify(env, ch, s) {
-            Verdict::Unadjudicated => {
-                Self::return_bond(env, ch);
-                Self::record(env, id, ch, Verdict::Unadjudicated);
-            }
             Verdict::ChallengeFails => Self::reject(env, id),
             Verdict::Cured => {
                 Self::return_bond(env, ch);
                 Self::record(env, id, ch, Verdict::Cured);
             }
             _ => {
-                let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-                let client = token::Client::new(env, &token_addr);
-                let me = env.current_contract_address();
-                if s.total_harm > 0 {
+                let (to_victim, to_challenger) = if s.total_harm > 0 {
                     // The fraud waterfall's per-claim shares; the pots and the
                     // reasons for each are in `price_fraud`.
-                    let vault: Address = env
-                        .storage()
-                        .instance()
-                        .get(&DataKey::ReserveVault)
-                        .unwrap();
                     let w = Self::weight(ch, s);
                     let vw = Self::victim_weight(ch);
                     // Step 1: the victim's share of the reserve draw.
                     let v = Self::share(env, s.victim_pool, vw, s.arbitrated_harm);
-                    if v > 0 {
-                        Self::pay_from_reserve(env, &vault, cert_id, &ch.victim, v);
-                        s.victim_paid += v;
-                    }
+                    s.victim_paid += v;
                     // Step 2: the challenger's fee, from the reserve left over.
                     let f = Self::share(env, s.fee_pool, w, s.total_harm);
-                    if f > 0 {
-                        Self::pay_from_reserve(env, &vault, cert_id, &ch.challenger, f);
-                        s.fee_paid += f;
-                    }
-                    // Step 3: the victim's share of the slash, held here since
-                    // pricing.
+                    s.fee_paid += f;
+                    // Step 3: the victim's share of the slash.
                     let sv = Self::share(env, s.slash_to_victims, vw, s.arbitrated_harm);
-                    if sv > 0 {
-                        client.transfer(&me, &ch.victim, &sv);
-                        Self::release_payout(env, sv);
-                        s.slash_victims_paid += sv;
-                    }
-                    // Step 4: the victim's share of the forfeited premium,
-                    // held here since pricing.
+                    s.slash_victims_paid += sv;
+                    // Step 4: the victim's share of the forfeited premium.
                     let p = Self::share(env, s.premium_received, vw, s.arbitrated_harm);
-                    if p > 0 {
-                        client.transfer(&me, &ch.victim, &p);
-                        Self::release_payout(env, p);
-                        s.premium_paid += p;
-                    }
-                } else if s.bounty_share > 0 {
+                    s.premium_paid += p;
+                    (v + sv + p, f)
+                } else {
                     // Hygiene: an equal share of the one bounty, reserved at
                     // pricing.
-                    client.transfer(&me, &ch.challenger, &s.bounty_share);
-                    Self::release_payout(env, s.bounty_share);
-                }
-                // Step 6: every admitted challenger's bond comes back.
+                    (0, s.bounty_share)
+                };
+                Self::credit(env, &ch.victim, to_victim);
+                Self::credit(env, &ch.challenger, to_challenger);
+                // Step 6: every admitted challenger's bond is credited back.
                 Self::return_bond(env, ch);
                 Self::record(env, id, ch, Verdict::ChallengeWins);
             }
@@ -1464,54 +1506,36 @@ impl ChallengeManager {
             .unwrap();
 
         if s.total_harm > 0 {
-            let vault: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::ReserveVault)
-                .unwrap();
             let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
-            let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-            let client = token::Client::new(env, &token_addr);
-            let me = env.current_contract_address();
-            // What step 1 did not hand to a victim. Two things land here: the
-            // rounding remainder, because integer division truncates and the
-            // shares can sum to a stroop or two under the pool; and — since R2
-            // — the whole share of every predicate-computed claim, which is a
-            // real amount and not a rounding crumb. Both go to the TREASURY
-            // rather than to a claimant, because handing it to "the largest
-            // claim" or "the first claim" would make a payout depend on
-            // tie-breaking — which is ordering value, the exact thing this
-            // window exists to destroy. The treasury is not a party to the
-            // window and cannot be gamed into being one. The rounding part is
-            // bounded by (claims - 1) stroops, i.e. 10^-7 USDC each. Nothing is
-            // stranded and nothing is conjured: the total leaving the reserve
-            // in step 1 is exactly `reserve_draw`.
-            if s.reserve_draw - s.victim_paid > 0 {
-                Self::pay_from_reserve(
-                    env,
-                    &vault,
-                    cert_id,
-                    &treasury,
-                    s.reserve_draw - s.victim_paid,
-                );
-            }
-            // Step 2's rounding remainder, the same way.
-            if s.fee_pool - s.fee_paid > 0 {
-                Self::pay_from_reserve(env, &vault, cert_id, &treasury, s.fee_pool - s.fee_paid);
-            }
-            // Step 3: the slash beyond the assessed victims' unpaid harm, plus
-            // its rounding remainder.
-            if s.slash - s.slash_victims_paid > 0 {
-                client.transfer(&me, &treasury, &(s.slash - s.slash_victims_paid));
-                Self::release_payout(env, s.slash - s.slash_victims_paid);
-            }
-            // Step 4's rounding remainder. It matters more here: any stroop
-            // left behind would silently join the bounty pool, which is
-            // forfeited-bond money and nothing else.
-            if s.premium_received - s.premium_paid > 0 {
-                client.transfer(&me, &treasury, &(s.premium_received - s.premium_paid));
-                Self::release_payout(env, s.premium_received - s.premium_paid);
-            }
+            // Everything no claim was owed, CREDITED to the treasury like any
+            // other recipient (see `credit` for why it is not pushed):
+            //
+            // * What step 1 did not hand to a victim. Two things land here:
+            //   the rounding remainder, because integer division truncates
+            //   and the shares can sum to a stroop or two under the pool; and
+            //   — since R2 — the whole share of every predicate-computed
+            //   claim, which is a real amount and not a rounding crumb. Both
+            //   go to the TREASURY rather than to a claimant, because handing
+            //   it to "the largest claim" or "the first claim" would make a
+            //   payout depend on tie-breaking — which is ordering value, the
+            //   exact thing this window exists to destroy. The treasury is
+            //   not a party to the window and cannot be gamed into being one.
+            //   The rounding part is bounded by (claims - 1) stroops, i.e.
+            //   10^-7 USDC each.
+            // * Step 2's rounding remainder, the same way.
+            // * Step 3: the slash beyond the assessed victims' unpaid harm,
+            //   plus its rounding remainder.
+            // * Step 4's rounding remainder. It matters more here: any stroop
+            //   left behind would silently join the bounty pool, which is
+            //   forfeited-bond money and nothing else.
+            //
+            // Nothing is stranded and nothing is conjured: with these, every
+            // pot `price` took delivery of is credited in full.
+            let rest = (s.reserve_draw - s.victim_paid)
+                + (s.fee_pool - s.fee_paid)
+                + (s.slash - s.slash_victims_paid)
+                + (s.premium_received - s.premium_paid);
+            Self::credit(env, &treasury, rest);
         } else if let Some(pv) = Self::premium_vault(env) {
             // Step 4 in hygiene mode. The auditor was not slashed and nobody is
             // evidenced as harmed, so nothing is forfeited to a victim: accrual
@@ -1608,6 +1632,32 @@ impl ChallengeManager {
         env.storage()
             .instance()
             .get(&DataKey::ChallengeCount)
+            .unwrap_or(0)
+    }
+
+    /// Withdraw everything settlements have credited to `to`: returned bonds,
+    /// fees, bounties, victim compensation, and for the treasury its share.
+    /// Returns the amount sent; with nothing owed it sends nothing and
+    /// returns 0, so calling it twice is harmless. Only `to` may call it.
+    pub fn withdraw_payout(env: Env, to: Address) -> i128 {
+        to.require_auth();
+        let key = DataKey::Payout(to.clone());
+        let owed: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if owed <= 0 {
+            return 0;
+        }
+        env.storage().persistent().remove(&key);
+        Self::release_payout(&env, owed);
+        let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        token::Client::new(&env, &token_addr).transfer(&env.current_contract_address(), &to, &owed);
+        owed
+    }
+
+    /// What `who` may withdraw with `withdraw_payout`.
+    pub fn payout_of(env: Env, who: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Payout(who))
             .unwrap_or(0)
     }
 
@@ -1992,17 +2042,22 @@ impl ChallengeManager {
     //                                the rest (unaccrued, and accrued above
     //                                the cap) -> the PremiumVault's TREASURY
     //     5. allocation retires; unslashed remainder returns to free stake
-    //     6. certificate invalidated; challenger's bond returned
+    //     6. certificate invalidated; challenger's bond credited back
     //
     // Every line closes a specific attack. Before "simplifying" any of them,
     // read the reason attached to it — v1 had none of these and paid a
     // colluding operator the auditor's entire bond for the price of one lie.
     //
-    // The pots are sized here, once, from the whole window (`price`); each
-    // claim's share is paid when pass 2 visits it (`pay_claim`), and the
-    // remainders go to the treasury at the end (`finish`).
+    // The pots are sized here, once, from the whole window (`price`), which
+    // also takes delivery of the reserve draw and fee, the slash and the
+    // forfeited premium into this contract. Each claim's share is CREDITED
+    // when pass 2 visits it (`pay_claim`), the remainders are credited to the
+    // treasury at the end (`finish`), and every recipient withdraws its own
+    // credit (`withdraw_payout`). No step of a settlement transfers a token
+    // to an individual — see `credit` for why.
 
-    /// Size every pot, once pass 1 has read the whole window.
+    /// Size every pot — a step of its own, after the scan has read the whole
+    /// window.
     ///
     /// `total_harm` is the sum of the admitted claims' weights: their
     /// **recorded** harm, with a shared shortfall counted once (see `weight`).
@@ -2177,6 +2232,21 @@ impl ChallengeManager {
             fee_pool = reserve_left;
         }
 
+        // Steps 1 and 2 leave the vault here, in one draw into this contract,
+        // and are credited to their recipients as the pay pass visits each
+        // claim (`finish` credits the treasury the rest). The vault only ever
+        // pays this contract, so no recipient can make the draw fail.
+        if reserve_draw + fee_pool > 0 {
+            Self::pay_from_reserve(
+                env,
+                &vault,
+                cert_id,
+                &env.current_contract_address(),
+                reserve_draw + fee_pool,
+            );
+            Self::hold_payout(env, reserve_draw + fee_pool);
+        }
+
         // 3. Auditor slash — to the arbiter-assessed victims' UNPAID harm
         //    first, and only then to the TREASURY.
         //
@@ -2206,8 +2276,8 @@ impl ChallengeManager {
         //    Who receives it does not change its size.
         //
         //    ONE SLASH, TO THIS CONTRACT. `slash_allocation` pays one address,
-        //    so the whole slash is taken once, into this contract, and fanned
-        //    out from here as pass 2 visits each victim; `finish` sends the
+        //    so the whole slash is taken once, into this contract, and credited
+        //    out from here as pass 2 visits each victim; `finish` credits the
         //    rest to the treasury. The auditor is debited exactly `slash`
         //    either way. While it is held it is counted in `PayoutsHeld`, so
         //    it is never mistaken for bounty-pool money.
@@ -2250,7 +2320,7 @@ impl ChallengeManager {
         //    victims and `forfeit` pays one address; calling it once per victim
         //    would hand the whole pot to whoever was called first, which is the
         //    ordering value this window exists to remove. So the ChallengeManager
-        //    takes delivery and fans the money out pro rata as pass 2 visits
+        //    takes delivery and credits the money out pro rata as pass 2 visits
         //    each victim. Until then it is counted in `PayoutsHeld`, so the
         //    bounty pool never sees it.
         //
@@ -2338,7 +2408,7 @@ impl ChallengeManager {
     /// definition, so there is no ratio to divide by; equal shares are
     /// order-independent, which is what actually matters here. The remainder
     /// of an unequal division stays in the pool. The shares are reserved in
-    /// `PayoutsHeld` until pass 2 pays them.
+    /// `PayoutsHeld` until pass 2 credits them.
     fn price_hygiene(env: &Env, s: &mut Settlement) {
         let pool = Self::free_balance(env, s.rejected_stake);
         let bounty = if HYGIENE_BOUNTY < pool {
@@ -2397,14 +2467,35 @@ impl ChallengeManager {
         );
     }
 
+    /// The bond stops being a bond and becomes a payout credit to its
+    /// challenger. The tokens stay where they are.
     fn return_bond(env: &Env, ch: &Challenge) {
-        let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-        token::Client::new(env, &token_addr).transfer(
-            &env.current_contract_address(),
-            &ch.challenger,
-            &ch.stake,
-        );
         Self::release_bond_liability(env, ch.stake);
+        Self::hold_payout(env, ch.stake);
+        Self::credit(env, &ch.challenger, ch.stake);
+    }
+
+    /// Credit `amount` to `who`'s payout balance. The money must already be
+    /// counted in `PayoutsHeld`; crediting moves it from "held for a pot" to
+    /// "held for `who`" and changes no total.
+    ///
+    /// WHY CREDIT AND NOT PUSH. A token transfer to an address that cannot
+    /// receive — a G-account without a trustline for the token, say — panics,
+    /// and a panic inside a settlement step makes every retry of that step
+    /// panic too. With the certificate frozen until the settlement finishes,
+    /// one such recipient would freeze it for ever. So a settlement transfers
+    /// nothing to any individual: it credits, and each recipient withdraws for
+    /// themselves (`withdraw_payout`), where a failure is theirs alone. The
+    /// treasury is credited the same way: it is an arbitrary address named at
+    /// `initialize`, and could be unable to receive just as well.
+    fn credit(env: &Env, who: &Address, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = DataKey::Payout(who.clone());
+        let owed: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage().persistent().set(&key, &(owed + amount));
+        Self::bump(env, &key);
     }
 
     fn release_bond_liability(env: &Env, amount: i128) {
@@ -2884,6 +2975,13 @@ mod tests {
         assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
         assert_eq!(client.window_closes_at(&1u64), CLAIM_WINDOW_SECONDS);
 
+        // Scan, price and pay leave it frozen; only the fourth call, `finish`,
+        // lifts it.
+        for _ in 0..3 {
+            client.close_window(&1u64);
+            assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
+            assert_eq!(client.window_closes_at(&1u64), CLAIM_WINDOW_SECONDS);
+        }
         client.close_window(&1u64);
         assert_eq!(frozen_until(&env, &contract_id), 0);
         assert_eq!(client.window_closes_at(&1u64), 0);
@@ -2902,6 +3000,11 @@ mod tests {
         client.resolve_by_arbiter(&1u64, &false, &0i128, &Address::generate(&env));
         assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
 
+        // Four calls: scan, price, pay, finish. Only the last lifts it.
+        for _ in 0..3 {
+            client.close_window_early(&1u64);
+            assert_eq!(frozen_until(&env, &contract_id), u64::MAX);
+        }
         client.close_window_early(&1u64);
         assert_eq!(frozen_until(&env, &contract_id), 0);
         assert_eq!(client.window_closes_at(&1u64), 0);
@@ -3075,7 +3178,10 @@ mod tests {
         assert_eq!(freeze.get_claim_freeze(&1u64), u64::MAX);
 
         env.ledger().set_timestamp(CLAIM_WINDOW_SECONDS);
-        client.close_window(&1u64);
+        // Scan, price, pay, finish.
+        for _ in 0..4 {
+            client.close_window(&1u64);
+        }
 
         assert_eq!(freeze.get_claim_freeze(&1u64), 0);
         assert!(client.is_settled(&1u64));
