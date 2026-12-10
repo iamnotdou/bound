@@ -50,14 +50,41 @@ impl MockToken {
     }
 }
 
+/// The ChallengeManager, as far as `release_allocation` reads it: whether a
+/// claim window is open on a certificate. `0` means none, as in the real
+/// contract.
+#[soroban_sdk::contract]
+pub struct MockChallengeManager;
+
+#[soroban_sdk::contractimpl]
+impl MockChallengeManager {
+    pub fn set_window(env: Env, cert_id: u64, closes_at: u64) {
+        env.storage().persistent().set(&cert_id, &closes_at);
+    }
+    pub fn window_closes_at(env: Env, cert_id: u64) -> u64 {
+        env.storage().persistent().get(&cert_id).unwrap_or(0)
+    }
+}
+
+/// Register a mock ChallengeManager and keep its instance alive across the
+/// TTL test's ledger jumps. No window is open until `set_window` says so.
+fn register_cm(env: &Env) -> Address {
+    let cm = env.register(MockChallengeManager, ());
+    env.as_contract(&cm, || {
+        env.storage().instance().extend_ttl(KEEP_ALIVE, KEEP_ALIVE)
+    });
+    cm
+}
+
 struct Fixture<'a> {
     registry: MockRegistryClient<'a>,
+    cm: MockChallengeManagerClient<'a>,
     client: AuditorStakingClient<'a>,
     treasury: Address,
 }
 
 fn setup(env: &Env, min_stake: i128) -> Fixture<'_> {
-    let cm = Address::generate(env);
+    let cm = register_cm(env);
     let registry = env.register(MockRegistry, ());
     let token = Address::generate(env);
     let treasury = Address::generate(env);
@@ -66,6 +93,7 @@ fn setup(env: &Env, min_stake: i128) -> Fixture<'_> {
     client.initialize(&cm, &registry, &token, &min_stake);
     Fixture {
         registry: MockRegistryClient::new(env, &registry),
+        cm: MockChallengeManagerClient::new(env, &cm),
         client,
         treasury,
     }
@@ -278,7 +306,7 @@ fn test_release_withdraws_free_stake_only() {
 fn test_a_partial_slash_keeps_the_release_entries_alive() {
     let env = Env::default();
     env.mock_all_auths();
-    let cm = Address::generate(&env);
+    let cm = register_cm(&env);
     let registry = env.register(MockRegistry, ());
     let token = env.register(MockToken, ());
     let treasury = Address::generate(&env);
@@ -309,4 +337,46 @@ fn test_a_partial_slash_keeps_the_release_entries_alive() {
     assert_eq!(client.get_allocation(&1u64), 0);
     assert_eq!(client.get_allocated(&auditor), 0);
     assert_eq!(client.get_stake(&auditor), 500_0000000);
+}
+
+/// A claim window with no freeze behind it (an unruled `FakeSignature` claim,
+/// R3) does not move the settlement deadline. Past that deadline the
+/// allocation must still stay put while the window is open, or a later fraud
+/// verdict slashes an allocation that has already been freed.
+#[test]
+#[should_panic(expected = "claim_window_open")]
+fn test_release_allocation_refuses_while_a_claim_window_is_open() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let f = setup(&env, 100_0000000);
+    let auditor = Address::generate(&env);
+    credit(&env, &f.client, &auditor, 600_0000000);
+    f.client.allocate(&auditor, &1u64, &400_0000000, &5_000u64);
+    f.registry.set_deadline(&1u64, &5_000u64);
+    f.cm.set_window(&1u64, &7_000u64);
+
+    env.ledger().set_timestamp(6_000); // deadline passed, window open
+    f.client.release_allocation(&1u64);
+}
+
+/// Settling a window clears it, and from then on the allocation unwinds on the
+/// deadline alone.
+#[test]
+fn test_release_allocation_proceeds_once_the_window_is_cleared() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let f = setup(&env, 100_0000000);
+    let auditor = Address::generate(&env);
+    credit(&env, &f.client, &auditor, 600_0000000);
+    f.client.allocate(&auditor, &1u64, &400_0000000, &5_000u64);
+    f.registry.set_deadline(&1u64, &5_000u64);
+    f.cm.set_window(&1u64, &7_000u64);
+
+    env.ledger().set_timestamp(8_000); // past the deadline and the close
+    assert!(f.client.try_release_allocation(&1u64).is_err());
+
+    f.cm.set_window(&1u64, &0u64); // settled
+    f.client.release_allocation(&1u64);
+    assert_eq!(f.client.get_allocation(&1u64), 0);
+    assert_eq!(f.client.get_free_stake(&auditor), 600_0000000);
 }
