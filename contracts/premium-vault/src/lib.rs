@@ -90,7 +90,9 @@ pub enum DataKey {
     ChallengeManager,
     Token,
     /// Where the protocol fee share, every forfeited stroop not paid to the
-    /// victim, and a hygiene kill's unaccrued remainder go. Named once
+    /// victim, and a hygiene kill's unaccrued remainder go. The fee share is
+    /// transferred at payment; the settlement shares are credited to
+    /// `TreasuryOwed` and collected with `withdraw_treasury`. Named once
     /// at `initialize`, with no admin and no setter — the same rule the
     /// ChallengeManager's treasury follows, and for the same reason: a mutable
     /// destination for forfeited money is a prize somebody can aim.
@@ -100,6 +102,11 @@ pub enum DataKey {
     /// The protocol's share of each premium, in basis points of the premium.
     FeeBps,
     Coverage(u64),
+    /// Settlement money credited to the treasury and not yet withdrawn: the
+    /// treasury's share of every `forfeit` and every `terminate`. Paid out
+    /// only by `withdraw_treasury`. Instance storage, so it lives exactly as
+    /// long as the contract does.
+    TreasuryOwed,
 }
 
 #[contract]
@@ -244,11 +251,12 @@ impl PremiumVault {
             let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
             let client = token::Client::new(&env, &token_addr);
             client.transfer(&operator, &env.current_contract_address(), &premium);
-            // The protocol's share leaves immediately rather than being held and
-            // released later. Holding it would create a second pot with its own
-            // release rules, its own bug surface, and — as `fee-escrow` proved —
-            // its own way to get stuck. There is nothing to decide later: the
-            // fee is not contingent on anything.
+            // The protocol's share leaves immediately rather than being credited
+            // like the settlement shares are. A push is safe here and not in
+            // settlement: this call is the operator's own, so a treasury that
+            // cannot receive makes `pay_premium` fail — for every operator,
+            // until it can — but it can never strand a settlement. There is
+            // nothing to decide later: the fee is not contingent on anything.
             if protocol_fee > 0 {
                 let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
                 client.transfer(&env.current_contract_address(), &treasury, &protocol_fee);
@@ -375,7 +383,8 @@ impl PremiumVault {
     ///   else. Compensating a victim from it is the same left-pocket-to-right
     ///   move that makes self-dealing a wash on the reserve.
     /// - **Everything above the cap, and the entire unaccrued remainder → the
-    ///   treasury.** The cap is what preserves the second invariant, *everything
+    ///   treasury**, as a credit in `TreasuryOwed` rather than a transfer, so a
+    ///   treasury that cannot receive cannot make this call fail. The cap is what preserves the second invariant, *everything
     ///   stays capped by proven harm*: the victim can never receive more than
     ///   the harm that was proven, no matter how large the premium is. The
     ///   unaccrued remainder is nobody's — it is payment for coverage that will
@@ -433,14 +442,21 @@ impl PremiumVault {
         Self::bump_instance(&env);
         Self::bump_coverage(&env, cert_id, c.start, c.duration);
 
-        let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-        let client = token::Client::new(&env, &token_addr);
+        // The treasury's share is credited, not pushed: a treasury that could
+        // not receive (no trustline, deauthorised) would otherwise make this
+        // call — and the settlement step that makes it — panic on every retry.
+        // It collects with `withdraw_treasury`.
+        Self::credit_treasury(&env, to_treasury);
+
+        // `victim` stays a push. The ChallengeManager passes its own contract
+        // address, and a contract address needs no trustline to hold the token.
         if to_victim > 0 {
-            client.transfer(&env.current_contract_address(), &victim, &to_victim);
-        }
-        if to_treasury > 0 {
-            let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
-            client.transfer(&env.current_contract_address(), &treasury, &to_treasury);
+            let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+            token::Client::new(&env, &token_addr).transfer(
+                &env.current_contract_address(),
+                &victim,
+                &to_victim,
+            );
         }
 
         to_victim
@@ -451,7 +467,8 @@ impl PremiumVault {
     ///
     /// The premium is handled the only way consistent with that: accrual stops
     /// at the kill, the auditor **keeps** what accrued up to it and can still
-    /// claim it, and the unaccrued remainder goes to the treasury.
+    /// claim it, and the unaccrued remainder is credited to the treasury
+    /// (`TreasuryOwed`, collected with `withdraw_treasury`).
     ///
     /// - The auditor keeps the accrued share because hygiene mode explicitly
     ///   does not blame them — they covered the period they covered.
@@ -484,17 +501,47 @@ impl PremiumVault {
         Self::bump_instance(&env);
         Self::bump_coverage(&env, cert_id, c.start, c.duration);
 
-        if unaccrued > 0 {
-            let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-            let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
-            token::Client::new(&env, &token_addr).transfer(
-                &env.current_contract_address(),
-                &treasury,
-                &unaccrued,
-            );
-        }
+        // Credited, not pushed, for the same reason as in `forfeit`.
+        Self::credit_treasury(&env, unaccrued);
 
         unaccrued
+    }
+
+    /// The treasury collects everything `forfeit` and `terminate` have credited
+    /// to it. Only the stored treasury can call this; it moves the whole owed
+    /// balance and returns it, and with nothing owed it moves nothing and
+    /// returns 0.
+    ///
+    /// Settlement credits the treasury instead of paying it so that a treasury
+    /// which cannot receive can never make a settlement step fail. The cost of
+    /// that is this one extra call; a treasury that still cannot receive fails
+    /// here, and only here, and loses nothing — the credit stays put.
+    pub fn withdraw_treasury(env: Env) -> i128 {
+        let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
+        treasury.require_auth();
+
+        let owed = Self::treasury_owed(env.clone());
+        if owed <= 0 {
+            return 0;
+        }
+        env.storage().instance().set(&DataKey::TreasuryOwed, &0i128);
+        Self::bump_instance(&env);
+
+        let token_addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        token::Client::new(&env, &token_addr).transfer(
+            &env.current_contract_address(),
+            &treasury,
+            &owed,
+        );
+        owed
+    }
+
+    /// Settlement money credited to the treasury and not yet withdrawn.
+    pub fn treasury_owed(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TreasuryOwed)
+            .unwrap_or(0)
     }
 
     // ----- views ---------------------------------------------------------
@@ -629,6 +676,21 @@ impl PremiumVault {
             .checked_mul(elapsed as i128)
             .expect("accrual_overflow")
             / c.duration as i128
+    }
+
+    fn credit_treasury(env: &Env, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let owed: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TreasuryOwed)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryOwed, &(owed + amount));
+        Self::bump_instance(env);
     }
 
     fn coverage_of(env: &Env, cert_id: u64) -> Option<Coverage> {
