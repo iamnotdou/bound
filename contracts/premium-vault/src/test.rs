@@ -12,7 +12,7 @@
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{storage::Persistent as _, Address as _, Ledger as _},
     token, Env,
 };
 
@@ -833,4 +833,85 @@ fn two_certificates_do_not_touch_each_other() {
 
     // A is still dead.
     assert_eq!(f.vault().claim(&1u64), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Storage lifetime of the coverage record
+// ---------------------------------------------------------------------------
+
+/// The Registry's challenge window, repeated here so the test states the
+/// deadline independently of the constant the vault uses.
+const WINDOW: u64 = 7 * DAY;
+
+impl Fixture {
+    /// Remaining TTL, in ledgers, of one certificate's coverage record.
+    fn coverage_ttl(&self, cert_id: u64) -> u32 {
+        self.env.as_contract(&self.vault, || {
+            self.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Coverage(cert_id))
+        })
+    }
+}
+
+/// Ledgers between `now` and `deadline` at the 5-second close the TTL
+/// constants assume (17,280 a day), rounded up.
+fn ledgers_until(now: u64, deadline: u64) -> u32 {
+    (deadline - now).div_ceil(5) as u32
+}
+
+/// A 300-day certificate that nobody touches after payment must still have its
+/// coverage record live at the settlement deadline, or a fraud settlement
+/// aborts on `forfeit`. A flat 120-day TTL does not reach it.
+#[test]
+fn a_long_coverage_record_lives_past_its_settlement_deadline() {
+    let f = Fixture::new();
+    let start = 1_000u64;
+    let duration = 300 * DAY;
+    f.set_time(start);
+    f.cert(1, 1_500_0000000, start, duration);
+    f.vault().pay_premium(&1u64);
+
+    let needed = ledgers_until(start, start + duration + WINDOW);
+    assert!(needed > TTL_EXTEND_TO);
+    assert!(f.coverage_ttl(1) >= needed);
+}
+
+/// The same holds after a mid-coverage claim re-bumps the record.
+#[test]
+fn a_claim_keeps_a_long_coverage_record_live_past_the_deadline() {
+    let f = Fixture::new();
+    let start = 1_000u64;
+    let duration = 300 * DAY;
+    f.set_time(start);
+    f.cert(1, 1_500_0000000, start, duration);
+    f.vault().pay_premium(&1u64);
+
+    let now = start + 100 * DAY;
+    f.set_time(now);
+    assert!(f.vault().claim(&1u64) > 0);
+    assert!(f.coverage_ttl(1) >= ledgers_until(now, start + duration + WINDOW));
+}
+
+/// A short certificate keeps at least the 120-day floor it always had.
+#[test]
+fn a_short_coverage_record_keeps_the_120_day_floor() {
+    let f = Fixture::new();
+    f.set_time(1_000);
+    f.cert(1, 1_500_0000000, 1_000, 30 * DAY);
+    f.vault().pay_premium(&1u64);
+    assert!(f.coverage_ttl(1) >= TTL_EXTEND_TO);
+}
+
+/// A certificate longer than the host's maximum TTL is capped there rather
+/// than making the payment fail.
+#[test]
+fn a_coverage_longer_than_the_host_maximum_is_capped_not_refused() {
+    let f = Fixture::new();
+    f.set_time(1_000);
+    f.cert(1, 1_500_0000000, 1_000, 10 * SECONDS_PER_YEAR);
+    f.vault().pay_premium(&1u64);
+    let max = f.env.as_contract(&f.vault, || f.env.storage().max_ttl());
+    assert_eq!(f.coverage_ttl(1), max);
 }
