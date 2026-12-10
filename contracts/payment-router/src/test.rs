@@ -14,25 +14,74 @@ const CERT: u64 = 1;
 const EXPIRES_AT: u64 = 10_000;
 const CAP: i128 = 100_0000000; // $100
 
-/// A stand-in for the Registry exposing only the two views the router reads.
+/// A stand-in for the Registry exposing only the views the router reads.
 #[contract]
 pub struct MockRegistry;
 
 #[contracttype]
 pub enum MockKey {
     Operator(u64),
+    Agent(u64),
     ExpiresAt(u64),
+    Status(u64),
+}
+
+/// Encodes the same way as the Registry's `CertStatus`: the router decodes it
+/// by variant name.
+#[contracttype]
+#[derive(Clone)]
+pub enum MockCertStatus {
+    Pending,
+    Verified,
+    Invalid,
+}
+
+/// Only the field the router reads out of the Registry's `Certificate`. The
+/// router decodes `get_certificate` as a map and looks up `status` by name, so
+/// the missing fields do not matter.
+#[contracttype]
+pub struct MockCertificate {
+    pub status: MockCertStatus,
 }
 
 #[contractimpl]
 impl MockRegistry {
-    pub fn set_cert(env: Env, cert_id: u64, operator: Address, expires_at: u64) {
+    pub fn set_cert(env: Env, cert_id: u64, operator: Address, agent: Address, expires_at: u64) {
         env.storage()
             .persistent()
             .set(&MockKey::Operator(cert_id), &operator);
         env.storage()
             .persistent()
+            .set(&MockKey::Agent(cert_id), &agent);
+        env.storage()
+            .persistent()
             .set(&MockKey::ExpiresAt(cert_id), &expires_at);
+        env.storage()
+            .persistent()
+            .set(&MockKey::Status(cert_id), &MockCertStatus::Verified);
+    }
+
+    pub fn set_status(env: Env, cert_id: u64, status: MockCertStatus) {
+        env.storage()
+            .persistent()
+            .set(&MockKey::Status(cert_id), &status);
+    }
+
+    pub fn get_cert_agent(env: Env, cert_id: u64) -> Address {
+        env.storage()
+            .persistent()
+            .get(&MockKey::Agent(cert_id))
+            .expect("certificate_not_found")
+    }
+
+    pub fn get_certificate(env: Env, cert_id: u64) -> MockCertificate {
+        MockCertificate {
+            status: env
+                .storage()
+                .persistent()
+                .get(&MockKey::Status(cert_id))
+                .expect("certificate_not_found"),
+        }
     }
 
     pub fn get_cert_operator(env: Env, cert_id: u64) -> Address {
@@ -54,6 +103,7 @@ struct World<'a> {
     env: Env,
     router: PaymentRouterClient<'a>,
     router_id: Address,
+    registry: Address,
     usdc: Address,
     operator: Address,
     agent: Address,
@@ -74,7 +124,7 @@ impl World<'_> {
         let agent = Address::generate(&env);
 
         let registry = env.register(MockRegistry, ());
-        MockRegistryClient::new(&env, &registry).set_cert(&CERT, &operator, &EXPIRES_AT);
+        MockRegistryClient::new(&env, &registry).set_cert(&CERT, &operator, &agent, &EXPIRES_AT);
 
         let router_id = env.register(PaymentRouter, ());
         let router = PaymentRouterClient::new(&env, &router_id);
@@ -84,6 +134,7 @@ impl World<'_> {
             env,
             router,
             router_id,
+            registry,
             usdc,
             operator,
             agent,
@@ -102,6 +153,10 @@ impl World<'_> {
 
     fn addr(&self) -> Address {
         Address::generate(&self.env)
+    }
+
+    fn mock_registry(&self) -> MockRegistryClient<'_> {
+        MockRegistryClient::new(&self.env, &self.registry)
     }
 
     /// Enrolled agent, funded with `amount` of routed balance.
@@ -338,17 +393,62 @@ fn enrollment_makes_an_agent_tracked() {
 fn enrolling_twice_is_refused_for_the_same_and_a_different_certificate() {
     let w = World::new();
     let registry_cert2: u64 = 2;
+    // A second, equally valid certificate for the same agent, so the refusal
+    // below is `already_enrolled` and not a missing certificate.
+    w.mock_registry()
+        .set_cert(&registry_cert2, &w.operator, &w.agent, &EXPIRES_AT);
     w.router.enroll(&w.agent, &CERT, &CAP);
 
     assert!(w.router.try_enroll(&w.agent, &CERT, &CAP).is_err());
-    // Certificate 2 is not in the mock registry, so this fails in
-    // `get_cert_operator` with `certificate_not_found` before `already_enrolled`
-    // is reached. It does not exercise the different-certificate refusal.
     assert!(w
         .router
         .try_enroll(&w.agent, &registry_cert2, &CAP)
         .is_err());
     // The original binding is intact.
+    assert_eq!(w.router.cert_of(&w.agent), Some(CERT));
+}
+
+/// Enrollment binds the certificate's own agent and nobody else. Without this,
+/// an operator could enroll any second address it controls on the certificate
+/// and route through it, so the counter would no longer be the named agent's
+/// conduct.
+#[test]
+#[should_panic(expected = "not_cert_agent")]
+fn enroll_refuses_an_address_that_is_not_the_certificates_agent() {
+    let w = World::new();
+    let other = w.addr();
+    w.router.enroll(&other, &CERT, &CAP);
+}
+
+#[test]
+#[should_panic(expected = "cert_invalid")]
+fn enroll_refuses_an_invalidated_certificate() {
+    let w = World::new();
+    w.mock_registry()
+        .set_status(&CERT, &MockCertStatus::Invalid);
+    w.router.enroll(&w.agent, &CERT, &CAP);
+}
+
+#[test]
+#[should_panic(expected = "cert_expired")]
+fn enroll_refuses_an_expired_certificate() {
+    let w = World::new();
+    w.env.ledger().set_timestamp(EXPIRES_AT + 1);
+    w.router.enroll(&w.agent, &CERT, &CAP);
+}
+
+/// The boundaries that stay open. A Pending certificate may be enrolled:
+/// nothing in the SDK or the MCP tool orders `enroll` after `attest`, and
+/// metering a not-yet-attested certificate records evidence without promising
+/// anything. At exactly `expires_at` the certificate has not yet expired, the
+/// same strict `>` the meter uses.
+#[test]
+fn enroll_accepts_a_pending_certificate_and_one_at_exactly_its_expiry() {
+    let w = World::new();
+    w.mock_registry()
+        .set_status(&CERT, &MockCertStatus::Pending);
+    w.env.ledger().set_timestamp(EXPIRES_AT);
+    w.router.enroll(&w.agent, &CERT, &CAP);
     assert_eq!(w.router.cert_of(&w.agent), Some(CERT));
 }
 
@@ -728,6 +828,62 @@ fn the_spend_counter_errors_rather_than_wrapping() {
             .unwrap();
         assert_eq!(spent, i128::MAX - 1, "no wrap");
     });
+}
+
+// ---------------------------------------------------------------------------
+// Storage lifetime (defect L2)
+// ---------------------------------------------------------------------------
+
+/// An agent that keeps paying must never find its own enrollment archived.
+///
+/// The enrollment and the certificate config are read on every routed payment.
+/// If only `enroll`, `set_float_cap`, `halt` and `resume` extended them, an
+/// agent that simply kept paying would hit their TTL about 120 days after
+/// enrolling, and every later transfer would abort on an archived entry. Here
+/// the agent pays every 40 days for 240 days, twice that horizon.
+#[test]
+fn an_active_agents_enrollment_outlives_the_original_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let w = World::new();
+    let payee = w.addr();
+    w.enrolled(10_0000000);
+
+    let step = 40 * 17_280u32; // 40 days of ledgers
+    for i in 1..=6u32 {
+        w.env.ledger().set_sequence_number(i * step);
+        w.router.transfer(&w.agent, &payee, &DOLLAR);
+    }
+    assert_eq!(w.router.spent(&CERT), 6 * DOLLAR);
+    assert_eq!(w.router.cert_of(&w.agent), Some(CERT));
+    assert!(!w.router.is_halted(&CERT));
+
+    // Both entries were extended along the way, so they are good for at least
+    // the threshold beyond the last payment.
+    w.env.as_contract(&w.router_id, || {
+        let storage = w.env.storage().persistent();
+        assert!(storage.get_ttl(&DataKey::Enrolled(w.agent.clone())) >= TTL_THRESHOLD);
+        assert!(storage.get_ttl(&DataKey::Cert(CERT)) >= TTL_THRESHOLD);
+    });
+}
+
+/// The same for an enrolled agent that only ever *receives*: `do_transfer`
+/// reads the recipient's enrollment too, so it must keep it alive.
+#[test]
+fn an_enrolled_recipients_enrollment_outlives_the_original_ttl() {
+    let w = World::new();
+    let payer = w.addr();
+    w.mint(&payer, 100_0000000);
+    w.router.deposit(&payer, &10_0000000);
+    w.router.enroll(&w.agent, &CERT, &CAP);
+
+    let step = 40 * 17_280u32;
+    for i in 1..=6u32 {
+        w.env.ledger().set_sequence_number(i * step);
+        w.router.transfer(&payer, &w.agent, &DOLLAR);
+    }
+    assert_eq!(w.router.balance(&w.agent), 6 * DOLLAR);
+    assert_eq!(w.router.float(&CERT), 6 * DOLLAR);
 }
 
 #[test]
